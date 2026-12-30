@@ -41,6 +41,9 @@ jobs:
       - name: Show pinned Blood version
         run: blood --version
 
+      - name: Fetch locked Blood dependencies
+        run: blood pkg fetch
+
       - name: Run bounded parser, native, metainfo and local-test suites
         run: |
           blood test bencode_tests.blood
