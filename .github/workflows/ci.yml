@@ -92,14 +92,27 @@ jobs:
 
       - name: Independent download-only verification (libtorrent seeder, proxy, tcpdump, isolated netns)
         run: |
-          BLOOD_BIN="$(command -v blood)"
-          env "BLOODSWARM_REF_PYTHON=/tmp/refclient-venv/bin/python" "BLOODSWARM_BLOOD=$BLOOD_BIN" "BS_EVIDENCE_DIR=$RUNNER_TEMP/bloodswarm-independent-evidence" \
-            unshare -rn /tmp/refclient-venv/bin/python tests/independent/verify.py
+          # The hosted runner blocks unprivileged user namespaces, and root inside
+          # a user namespace cannot traverse runner-owned 0700 directories. Stage a
+          # root-owned readable copy of the repo, toolchain and package cache.
+          sudo rm -rf /tmp/bs-ci
+          sudo mkdir -p /tmp/bs-ci/home/.cache /tmp/bs-ci/evidence
+          sudo cp -a "$GITHUB_WORKSPACE" /tmp/bs-ci/repo
+          sudo cp -a "$HOME/.blood" /tmp/bs-ci/home/.blood
+          sudo cp -a "$HOME/.cache/blood" /tmp/bs-ci/home/.cache/blood
+          sudo chmod -R a+rX /tmp/bs-ci
+          sudo chmod 1777 /tmp/bs-ci/evidence
+          sudo env "HOME=/tmp/bs-ci/home" "BLOOD_TOOLCHAIN=0.0.25" \
+            "BLOODSWARM_REF_PYTHON=/tmp/refclient-venv/bin/python" \
+            "BLOODSWARM_BLOOD=/tmp/bs-ci/home/.blood/bin/blood" \
+            "BS_EVIDENCE_DIR=/tmp/bs-ci/evidence" \
+            unshare -rn /tmp/refclient-venv/bin/python /tmp/bs-ci/repo/tests/independent/verify.py
+          sudo chmod -R a+rX /tmp/bs-ci/evidence
 
       - name: Upload independent verification evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: independent-download-only-evidence
-          path: ${{ runner.temp }}/bloodswarm-independent-evidence
+          path: /tmp/bs-ci/evidence
           if-no-files-found: warn
