@@ -3,12 +3,20 @@
 set -eu
 
 SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-if [ -x "$SELF_DIR/bloodswarm" ] && [ -f "$SELF_DIR/packaging/bloodswarm.desktop.in" ]; then
-  PKG=$SELF_DIR; BIN=$PKG/bloodswarm; ICONS=$PKG/assets/icons; LIB=$PKG/lib/libwgpu_native.so; DESK=$PKG/packaging/bloodswarm.desktop.in; SVGM=$PKG/assets/bloodswarm.svg
-elif [ -f "$SELF_DIR/../packaging/bloodswarm.desktop.in" ]; then
-  ROOT=$(CDPATH= cd -- "$SELF_DIR/.." && pwd)
-  PKG=$ROOT; BIN=${BLOODSWARM_BIN:-$ROOT/bloodswarm}; ICONS=$ROOT/assets/icons; LIB=$ROOT/.native/wgpu/lib/libwgpu_native.so; DESK=$ROOT/packaging/bloodswarm.desktop.in; SVGM=$ROOT/assets/bloodswarm.svg
+ROOT=$(CDPATH= cd -- "$SELF_DIR/.." && pwd)
+PKG=$ROOT
+BIN=${BLOODSWARM_BIN:-$ROOT/bloodswarm}
+ICONS=$ROOT/assets/icons
+SVGM=$ROOT/assets/bloodswarm.svg
+DESK=$ROOT/packaging/bloodswarm.desktop.in
+if [ -f "$ROOT/lib/libwgpu_native.so" ]; then
+  LIB=$ROOT/lib/libwgpu_native.so
+elif [ -f "$ROOT/.native/wgpu/lib/libwgpu_native.so" ]; then
+  LIB=$ROOT/.native/wgpu/lib/libwgpu_native.so
 else
+  echo "install.sh: cannot find libwgpu_native.so in the package or .native" >&2; exit 2
+fi
+if [ ! -f "$DESK" ] || [ ! -d "$ICONS" ]; then
   echo "install.sh: cannot find the BloodSwarm package next to this script" >&2; exit 2
 fi
 
