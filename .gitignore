@@ -1,0 +1,13 @@
+# Local build environment and outputs
+.native/
+bloodswarm
+dist/
+*.o
+*.a
+# Local scratch and evidence
+*.log
+*.jpg
+# PNGs are ignored except icon assets and documentation screenshots
+*.png
+!assets/icons/*.png
+!docs/*.png
