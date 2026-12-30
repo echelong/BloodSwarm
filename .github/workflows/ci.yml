@@ -22,7 +22,7 @@ jobs:
       BLOOD_TOOLCHAIN: "0.0.25"
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install build prerequisites
         run: |
@@ -34,6 +34,9 @@ jobs:
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
           sh install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install pinned Blood toolchain 0.0.25
+        run: blood toolchain install 0.0.25
 
       - name: Show pinned Blood version
         run: blood --version
