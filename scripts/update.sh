@@ -8,7 +8,7 @@ if [ $# -ge 1 ]; then
   TMP=$(mktemp -d)
   trap 'rm -rf "$TMP"' EXIT
   tar -xzf "$TARBALL" -C "$TMP"
-  INNER=$(find "$TMP" -maxdepth 2 -name install.sh | head -n 1)
+  INNER=$(find "$TMP" -maxdepth 3 -name install.sh | head -n 1)
   [ -n "$INNER" ] || { echo "update.sh: install.sh not found in archive" >&2; exit 2; }
   sh "$INNER"
 else

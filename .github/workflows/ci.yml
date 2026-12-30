@@ -44,7 +44,7 @@ jobs:
       - name: Fetch locked Blood dependencies
         run: blood pkg fetch
 
-      - name: Run bounded parser, native, metainfo, local-test and download-only suites
+      - name: Run parser, native, metainfo, policy, worker and download-only suites
         run: |
           blood test bencode_tests.blood
           blood test native_tests.blood
@@ -52,6 +52,8 @@ jobs:
           blood test localtest_tests.blood
           blood test download_only_tests.blood
           blood test engine_ref_tests.blood
+          blood test policy_tests.blood
+          blood test worker_tests.blood
 
       # Native window builds need Linux graphics/font headers and wgpu-native.
       # They are documented in README.md and are not run in this hosted runner.

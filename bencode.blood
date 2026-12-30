@@ -264,6 +264,16 @@ pub fn parse(move data: Vec<u8>) -> Doc fails { Error } {
     Doc { data, nodes, root }
 }
 
+/// Parse one leading bencoded value and return the number of bytes it used.
+/// Used for BEP 9 metadata data messages, where a bencoded header is followed
+/// immediately by raw metadata bytes.
+pub fn parse_prefix(move data: Vec<u8>) -> (Doc, u64) fails { Error } {
+    if data.is_empty() { fail .UnexpectedEnd }
+    let nodes: Vec<Node> = []
+    let (root, end) = parse_value(data.view_of(), 0, 0, mut nodes)?
+    (Doc { data, nodes, root }, end)
+}
+
 /// Parse a bencoded byte string that must hold the whole buffer.
 pub fn parse_bytes_value(data: Vec<u8>) -> Vec<u8> fails { Error } {
     let doc = parse(data)?

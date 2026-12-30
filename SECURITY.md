@@ -8,19 +8,21 @@ Report suspected vulnerabilities privately through GitHub's security advisory fe
 
 ## Security model in this build
 
-- The app runs unprivileged and needs no root, daemon or permanent network service. Startup is offline. The renderer and UI run in one process. Nothing is installed for autostart.
-- **Strictly download-only.** The peer wire sender is allow-listed to `INTERESTED`, `NOT_INTERESTED`, `REQUEST` and `CANCEL`; `PIECE`, `HAVE`, `BITFIELD`, `EXTENDED`, `CHOKE` and `UNCHOKE` are refused by `peer.send_download_msg`. Handshake reserved bits are zero. There is no incoming peer listener (`listen`/`accept` absent from the engine), no DHT, PEX, LSD, UPnP, NAT-PMP, web seed or metadata exchange. Incoming `REQUEST` is counted and ignored. Settings/CLI/state have no upload or seeding options.
-- **Tracker honesty.** Announces send `uploaded=0` and `port=0`; completion sends `event=completed` with `uploaded=0`.
-- **Network policy.** Production requires a selected non-loopback, non-default-route IPv4 interface. The engine refuses before DNS or sockets otherwise; sockets use `SO_BINDTODEVICE`, bind the selected local address and `TCP_SYNCNT=3`; production policy rejects private/loopback endpoints and requires HTTPS trackers. Test-only HTTP/private-address policy is confined to the isolated verification harness and cannot be enabled from UI or saved settings.
+- The app runs unprivileged and needs no root, daemon or permanent network service. Startup is offline. The UI and detached hidden worker are one executable; the UI never downloads on its own thread. Nothing is installed for autostart.
+- **Strictly download-only.** The peer wire sender is allow-listed to `INTERESTED`, `NOT_INTERESTED`, `REQUEST` and `CANCEL`; `PIECE`, `HAVE`, `BITFIELD`, `EXTENDED`, `CHOKE` and `UNCHOKE` are refused by `peer.send_download_msg`. Handshake reserved bits are zero. There is no incoming peer listener (`listen`/`accept` absent from engine metadata worker), no DHT, PEX, LSD, UPnP, NAT-PMP or web seed. Incoming `REQUEST` is counted and ignored. Settings/CLI/state have no upload or seeding options.
+- **Metadata.** Magnet retrieval sends only BEP 10 handshake and `ut_metadata` requests; metadata is verified and never served; unsupported extensions are ignored; private torrents disable public discovery.
+- **Tracker honesty.** Announces send `uploaded=0` and `port=0`; completion sends `event=completed` with `uploaded=0`. Production requires HTTPS with OpenSSL certificate/hostname verification; HTTP/private-address test policy is confined to the isolated harness and cannot be enabled from UI or saved settings.
+- **Network policy.** Production requires a selected genuine tunnel (`tun`/`tap`/`wireguard`/`ppp`) that is UP with IPv4, a full default route or def1 pair and a successful `SO_BINDTODEVICE` bind. Ethernet/Wi-Fi/bridge/veth/dummy/loopback/ipip and default-route interfaces are refused before DNS or sockets. Sockets bind device and local address; DNS is bound UDP A-only. The tunnel is revalidated every second; protection loss closes peers and stops networking immediately with zero payload.
+- **Worker lifecycle.** Worker directories and request/status files are owner-only. The worker watches its UI parent and cancels on parent death. Queue concurrency is bounded 1–4. Verified partial staging is preserved for recheck/resume; crash and corrupt pieces are re-hashed before trust.
 - **Completion.** Verified staged files are `fsync`ed and renamed; existing destination files are refused; peers get `NOT_INTERESTED` and are closed; network activity stops; completed jobs never seed and nothing serves on restart.
-- **Parsers and paths.** Torrents, magnets, tracker replies and filenames are untrusted. Bencode parsing is bounded. Metainfo paths reject traversal, absolute paths, NUL, `.`/`..` and empty components; tests cover unsafe paths and bad piece lengths.
+- **Parsers and paths.** Torrents, magnets, tracker replies and filenames are untrusted. Bencode/metainfo/metadata parsing is bounded; paths reject traversal, absolute paths, NUL, `.`/`..` and empty components.
 - **State files.** Owner-only permissions under XDG paths. Full magnets are not stored; tracker query strings are masked in the interface.
-- **Third-party native code.** System libraries (OpenSSL, graphics/input/font) and bundled `wgpu-native` v29 only. OpenSSL certificate and hostname verification is configured for the HTTPS tracker client. libtorrent is a test dependency only and is not linked or shipped.
+- **Third-party native code.** System libraries (OpenSSL, graphics/input/font) and bundled `wgpu-native` v29 only. OpenSSL certificate and hostname verification is configured for HTTPS trackers. libtorrent is a test dependency only and is not linked or shipped.
 
 ## Known security limitations
 
-- Real VPN tunnel behavior (HTTPS tracker, bound DNS, live leak measurement, tunnel-loss watcher) is **not verified**; no watcher stops transfers on interface loss.
-- Asynchronous disk writes and parallel verification are not implemented; disk writes happen inline.
+- Real commercial VPN provider behavior (specific tunnel setup, provider kill-switch, live public-IP leak measurement) is **not verified**; isolated genuine `tun0` tests cover policy/TLS/revalidation logic only.
+- Real OS suspend/wake is not verified.
 - The local file picker shells out to `kdialog` without a shell; arguments are passed as data.
 - Desktop trust depends on KDE and GVfs support. The installer sets the executable bit and attempts `metadata::trusted=true`; if KDE still asks, use the launcher's Allow Launching action.
 

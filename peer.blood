@@ -63,6 +63,17 @@ pub struct PieceData {
     pub data: Vec<u8> = []
 }
 
+/// Measured outbound wire accounting recorded at the serialization boundary.
+/// File payload bytes can only be incremented by a PIECE frame, which the
+/// download-only sender always refuses before serialization.
+pub struct WireStats {
+    pub file_payload_bytes: u64 = 0
+    pub piece_msgs_sent: u64 = 0
+    pub control_bytes: u64 = 0
+    pub control_msgs_sent: u64 = 0
+    pub forbidden_attempts: u64 = 0
+}
+
 pub fn put_be32(mut out: Vec<u8>, v: u32) {
     out.push(((v >> 24) & 0xff).to_u8())
     out.push(((v >> 16) & 0xff).to_u8())
@@ -107,6 +118,13 @@ pub fn send_handshake(fd: i32, info_hash: [u8; 20], peer_id: [u8; 20]) -> () nee
     try { bloodswarm.native.send_all(fd, h.view_of())? } catch { _ => fail .Io }
 }
 
+/// Handshake sender that records the measured handshake bytes as protocol control.
+pub fn send_handshake_accounted(fd: i32, info_hash: [u8; 20], peer_id: [u8; 20], mut stats: WireStats) -> () needs { bloodswarm.native.NetSys } fails { PeerErr } {
+    let h = build_handshake(info_hash, peer_id)
+    try { bloodswarm.native.send_all(fd, h.view_of())? } catch { _ => fail .Io }
+    stats.control_bytes += h.len()
+}
+
 priv fn exact_bytes(fd: i32, need: u64, timeout_ms: i32) -> Vec<u8> needs { bloodswarm.native.NetSys } fails { PeerErr } {
     let out: Vec<u8> = []
     if need == 0 { return out }
@@ -130,7 +148,7 @@ pub fn recv_handshake(fd: i32, timeout_ms: i32) -> Handshake needs { bloodswarm.
 /// Send one length-prefixed peer message.
 /// Low-level message writer. Only the isolated first-party test peer and protocol
 /// tests call this directly; download engine code must use send_download_msg.
-pub fn send_msg(fd: i32, id: i32, payload: [u8]) -> () needs { bloodswarm.native.NetSys } fails { PeerErr } {
+priv fn encode_frame(id: i32, payload: [u8]) -> Vec<u8> fails { PeerErr } {
     let plen = payload.len()
     if plen + 1 > MAX_MESSAGE { fail .BadLength }
     let frame = std.bytes.Bytes.new()
@@ -140,7 +158,11 @@ pub fn send_msg(fd: i32, id: i32, payload: [u8]) -> () needs { bloodswarm.native
     frame.push_byte(((plen + 1) & 0xff).to_u8())
     frame.push_byte(id.to_u8())
     frame.push_bytes(payload)
-    let fv = std.bytes.Bytes.into_vec(move frame)
+    std.bytes.Bytes.into_vec(move frame)
+}
+
+pub fn send_msg(fd: i32, id: i32, payload: [u8]) -> () needs { bloodswarm.native.NetSys } fails { PeerErr } {
+    let fv = encode_frame(id, payload)?
     try { bloodswarm.native.send_all(fd, fv.view_of())? } catch { _ => fail .Io }
 }
 
@@ -149,18 +171,83 @@ pub fn send_msg(fd: i32, id: i32, payload: [u8]) -> () needs { bloodswarm.native
 /// requests/cancellations. Piece data, HAVE, BITFIELD, REQUEST handling replies and
 /// extension messages are refused at this lowest practical protocol layer.
 pub fn send_download_msg(fd: i32, id: i32, payload: [u8]) -> () needs { bloodswarm.native.NetSys } fails { PeerErr } {
+    let stats = WireStats {}
+    send_download_msg_accounted(fd, id, payload, mut stats)?
+}
+
+/// The accounted download-only sender. It refuses every upload-side or unknown
+/// message before serialization, counts the attempt, and records the measured
+/// frame bytes for allowed control messages at the serialization boundary.
+pub fn send_download_msg_accounted(fd: i32, id: i32, payload: [u8], mut stats: WireStats) -> () needs { bloodswarm.native.NetSys } fails { PeerErr } {
     let allowed = id == MSG_INTERESTED || id == MSG_NOT_INTERESTED || id == MSG_REQUEST || id == MSG_CANCEL
-    if !allowed { fail .UploadForbidden }
+    if !allowed || is_forbidden_download_msg(id) {
+        stats.forbidden_attempts += 1
+        fail .UploadForbidden
+    }
     if id == MSG_REQUEST || id == MSG_CANCEL {
         if payload.len() != 12 { fail .BadPayload }
     } else if payload.len() != 0 {
         fail .BadPayload
     }
-    send_msg(fd, id, payload)?
+    let fv = encode_frame(id, payload)?
+    try { bloodswarm.native.send_all(fd, fv.view_of())? } catch { _ => fail .Io }
+    if id == MSG_PIECE {
+        stats.file_payload_bytes += payload.len()
+        stats.piece_msgs_sent += 1
+    } else {
+        stats.control_bytes += fv.len()
+        stats.control_msgs_sent += 1
+    }
 }
 
 pub fn is_forbidden_download_msg(id: i32) -> bool {
     id == MSG_PIECE || id == MSG_HAVE || id == MSG_BITFIELD || id == MSG_EXTENDED || id == MSG_UNCHOKE || id == MSG_CHOKE
+}
+
+// ---- Narrow BEP 10 / BEP 9 metadata-retrieval senders ----
+// Only the metadata fetcher uses these. They can send the extension handshake and
+// an ut_metadata request (msg_type 0) and nothing else. There is no function to
+// send metadata data (msg_type 1) or reject messages (msg_type 2): BloodSwarm
+// never serves torrent metadata. File payload sends remain impossible.
+
+/// Handshake with the BEP 10 extension-protocol bit set (reserved byte 5, 0x10).
+pub fn build_handshake_ext(info_hash: [u8; 20], peer_id: [u8; 20]) -> Vec<u8> {
+    let h = build_handshake(info_hash, peer_id)
+    if h.len() >= 26 { h[25] = 0x10 }
+    h
+}
+
+pub fn send_handshake_ext_accounted(fd: i32, info_hash: [u8; 20], peer_id: [u8; 20], mut stats: WireStats) -> () needs { bloodswarm.native.NetSys } fails { PeerErr } {
+    let h = build_handshake_ext(info_hash, peer_id)
+    try { bloodswarm.native.send_all(fd, h.view_of())? } catch { _ => fail .Io }
+    stats.control_bytes += h.len()
+}
+
+pub fn send_ext_handshake_accounted(fd: i32, handshake_dict: [u8], mut stats: WireStats) -> () needs { bloodswarm.native.NetSys } fails { PeerErr } {
+    if handshake_dict.len() == 0 || handshake_dict.len() > 4096 { fail .BadPayload }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0u8)
+    out.push_bytes(handshake_dict)
+    let payload = std.bytes.Bytes.into_vec(move out)
+    let fv = encode_frame(MSG_EXTENDED, payload.view_of())?
+    try { bloodswarm.native.send_all(fd, fv.view_of())? } catch { _ => fail .Io }
+    stats.control_bytes += fv.len()
+    stats.control_msgs_sent += 1
+}
+
+/// Send a ut_metadata request (msg_type 0) using the peer's advertised extension id.
+pub fn send_metadata_request_accounted(fd: i32, remote_ext_id: u8, piece: u64, mut stats: WireStats) -> () needs { bloodswarm.native.NetSys } fails { PeerErr } {
+    if remote_ext_id == 0 || piece > 1_000_000u64 { fail .BadPayload }
+    let body = std.bytes.Bytes.new()
+    body.push_str("d8:msg_typei0e5:piecei${piece}ee")
+    let out = std.bytes.Bytes.new()
+    out.push_byte(remote_ext_id)
+    out.push_bytes(std.bytes.Bytes.into_vec(move body).view_of())
+    let payload = std.bytes.Bytes.into_vec(move out)
+    let fv = encode_frame(MSG_EXTENDED, payload.view_of())?
+    try { bloodswarm.native.send_all(fd, fv.view_of())? } catch { _ => fail .Io }
+    stats.control_bytes += fv.len()
+    stats.control_msgs_sent += 1
 }
 
 pub fn send_keepalive(fd: i32) -> () needs { bloodswarm.native.NetSys } fails { PeerErr } {

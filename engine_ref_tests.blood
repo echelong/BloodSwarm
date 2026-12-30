@@ -8,6 +8,18 @@ priv fn env_text(name: str) -> str needs { std.sys.Env } {
     try { std.os.env(name)? } catch { _ => "" }
 }
 
+priv fn env_u64(name: str) -> u64 needs { std.sys.Env } {
+    let s = env_text(name)
+    let b = std.bytes.of_str(s)
+    let v: u64 = 0
+    if b.len() == 0 || b.len() > 18 { return 0 }
+    for i in 0..b.len() {
+        if b[i] < '0' || b[i] > '9' { return 0 }
+        v = v * 10 + (b[i] - '0').to_u64()
+    }
+    v
+}
+
 priv fn selected_from_env(envlist: str, nfiles: u64) -> Vec<bool> {
     let sel = Vec.filled(nfiles, false)
     let b = std.bytes.of_str(envlist)
@@ -55,7 +67,7 @@ priv fn parse_peer(s: str) -> (bool, bloodswarm.tracker.PeerAddr) {
 }
 
 test "independent reference seeder download-only harness" {
-    provide { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.SystemFs, std.sys.Threads.Live, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let mode = env_text("BLOODSWARM_REF_MODE")
         if mode.len() > 0 {
             let torrent_path = env_text("BLOODSWARM_REF_TORRENT")
@@ -67,6 +79,10 @@ test "independent reference seeder download-only harness" {
             let peer_s = env_text("BLOODSWARM_REF_EXTRA_PEER")
             let sel_s = env_text("BLOODSWARM_REF_SELECT")
             let expect_refused = env_text("BLOODSWARM_REF_EXPECT_REFUSED") == "1"
+            let expect_resume = env_text("BLOODSWARM_REF_EXPECT_RESUME") == "1"
+            let progress_path = env_text("BLOODSWARM_REF_PROGRESS")
+            let inactivity_ms = env_u64("BLOODSWARM_REF_INACTIVITY_MS")
+            let max_ms = env_u64("BLOODSWARM_REF_MAX_DURATION_MS")
 
             let rawb = std.sys.Fs.read_regular_bounded_nofollow(torrent_path, 16_777_216)?
             let raw: Vec<u8> = []
@@ -114,7 +130,9 @@ test "independent reference seeder download-only harness" {
 
             let cfg = bloodswarm.engine.Config {
                 torrent: t.clone(), destination: dest.clone(), selected, policy,
-                extra_peers: extra, trackers, max_peers: 8, max_duration_ms: 90_000,
+                extra_peers: extra, trackers, max_peers: 8, max_duration_ms: max_ms,
+                inactivity_timeout_ms: if inactivity_ms > 0 { inactivity_ms } else { 60_000 },
+                progress_path: progress_path.clone(),
             }
             let r = bloodswarm.engine.download(cfg)
             let js = bloodswarm.engine.Report.json(r)
@@ -124,6 +142,7 @@ test "independent reference seeder download-only harness" {
                 assert !r.ok
                 assert r.state == bloodswarm.engine.STATE_FAILED
                 assert r.peers_connected == 0
+                assert r.trackers_announced == 0
                 assert r.downloaded_bytes == 0
                 assert r.files_written == 0
                 assert r.payload_sent_bytes == 0
@@ -137,12 +156,20 @@ test "independent reference seeder download-only harness" {
                 assert r.trackers_announced == 0
                 assert r.downloaded_bytes == 0
                 assert r.payload_sent_bytes == 0
+            } else if mode == "attempt" || mode == "crash" {
+                // Failure/interruption scenarios are judged in verify.py from the report.
+                assert r.payload_sent_bytes == 0
+                assert r.piece_msgs_sent == 0
             } else {
                 assert r.ok
                 assert r.state == bloodswarm.engine.STATE_COMPLETED
                 assert r.error.len() == 0
                 assert r.payload_sent_bytes == 0
                 assert r.piece_msgs_sent == 0
+                assert r.control_bytes_sent > 0
+                assert r.control_msgs_sent > 0
+                assert r.completed_event_reported
+                assert !r.resumable
                 assert r.listening_sockets == 0
                 assert r.stopped_cleanly
                 assert r.pieces_verified == r.pieces_selected
@@ -150,6 +177,10 @@ test "independent reference seeder download-only harness" {
                 assert r.files_written == r.files_selected
                 if mode == "selective" { assert r.selective }
                 if expect_refused { assert r.refused_requests >= 1 }
+                if expect_resume {
+                    assert r.resumed_pieces > 0
+                    assert r.resumed_bytes > 0
+                }
             }
         }
     }

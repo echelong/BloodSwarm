@@ -1,4 +1,6 @@
-/// BloodSwarm — local-first KDE BitTorrent client (Blood Neon interface).
+/// BloodSwarm — local-first KDE BitTorrent client (Blood Neon 2.0 interface).
+/// Download-only forever. Network transfers run in detached worker processes;
+/// the UI polls atomic progress files and never blocks on network I/O.
 namespace bloodswarm
 
 @derive(Copy, Eq) pub enum Screen { Main, Route, Vpn, Settings, Privacy, Magnet, MagnetReview }
@@ -6,28 +8,46 @@ namespace bloodswarm
 pub enum Msg {
     Select(i64), Tab(u8), ToggleInspector, RunTest(bool), Open(Screen), Back,
     PickInterface(u64), ClearInterface, ToggleSession,
-    PauseAll, PauseSelected, ResumeSelected, RemoveSelected, RecheckSelected,
+    PauseAll, PauseSelected, ResumeSelected, StopSelected, RestartSelected,
+    RemoveSelected, RequestDeleteFiles, ConfirmDeleteFiles, CancelDeleteFiles,
+    RecheckSelected, SelectFile(u64),
     SelectPiece(u64), LocateFile, AddTorrent, MagnetChanged(str), ReviewMagnet,
     ConfirmMagnet, CancelMagnet, ClearHistory,
+    SearchChanged(str), SetFilter(u8), CycleSort, ToggleSortDir,
+    ToggleFile(u64), CycleFilePriority(u64), CycleTag, MoveJobUp, MoveJobDown,
+    ChooseDestination, ChooseJobDestination, OpenFolder,
+    ToggleReduceMotion, CycleConcurrency(u64), ToggleDiscovery(u8),
+    Tick,
 }
 
-pub struct FileView { pub path: str = "", pub length: u64 = 0 }
+pub struct FileView {
+    pub path: str = ""
+    pub length: u64 = 0
+    pub selected: bool = true
+    pub priority: u8 = 2,
+}
 
 pub struct Job {
-    pub name: str = "",
-    pub info_hash: str = "",
-    pub state: u8 = 0,       // 0 stopped, 1 paused, 2 completed, 3 blocked/ready
-    pub kind: u8 = 0,        // 0 torrent, 1 local test, 2 magnet
+    pub name: str = ""
+    pub info_hash: str = ""
+    pub state: u8 = 0,       // 0 stopped,1 paused,2 completed,3 blocked,4 queued,5 verifying/metadata/recheck,6 downloading,7 stalled,8 protection lost,9 failed
+    pub kind: u8 = 0,        // 0 torrent, 1 local test, 2 magnet awaiting metadata
     pub size: u64 = 0,
     pub pieces: u64 = 0,
     pub verified: u64 = 0,
     pub piece_length: u64 = 0,
     pub files: Vec<FileView> = [],
     pub trackers: Vec<str> = [],
+    pub tracker_groups: Vec<Vec<str>> = [],
     pub is_private: bool = false,
     pub has_v1: bool = false,
     pub has_v2: bool = false,
     pub persist_id: str = "",
+    pub work_key: str = "",
+    pub torrent_path: str = "",
+    pub magnet_uri: str = "",
+    pub dest: str = "",
+    pub tag: str = "",
     pub selected_piece: i64 = -1,
     pub selected_file: i64 = -1,
     pub sha256: str = "",
@@ -42,10 +62,27 @@ pub struct Job {
     pub download_total_bytes: u64 = 0,
     pub elapsed_ms: u64 = 0,
     pub sources_used: u64 = 0,
+    pub sources_active: u64 = 0,
     pub refused_requests: u64 = 0,
     pub payload_sent_bytes: u64 = 0,
+    pub control_bytes_sent: u64 = 0,
+    pub forbidden_attempts: u64 = 0,
+    pub listening_sockets: u64 = 0,
     pub integrity_ok: bool = false,
     pub completed_reported: bool = false,
+    pub tracker_status: str = "",
+    pub tracker_ok: bool = false,
+    pub tracker_lines: Vec<str> = [],
+    pub trackers_announced: u64 = 0,
+    pub tracker_errors: u64 = 0,
+    pub piece_map: Vec<u8> = [],
+    // Runtime worker state (not persisted as user data).
+    pub worker_pid: u32 = 0,
+    pub stop_mode: u8 = 0,   // 0 none, 1 pause, 2 stop, 3 restart, 4 remove
+    pub rechecking: bool = false,
+    pub metadata_size: u64 = 0,
+    pub metadata_got: u64 = 0,
+    pub metadata_done: bool = false,
 }
 
 pub struct State {
@@ -54,8 +91,9 @@ pub struct State {
     pub selected: i64 = -1,
     pub tab: u8 = 0,
     pub inspector_open: bool = true,
-    pub route: u8 = 0,  // 0 offline, 1 blocked, 2 bound, 3 local test
+    pub route: u8 = 0,  // 0 offline, 1 blocked/protection lost, 2 bound tunnel, 3 local test
     pub route_device: str = "",
+    pub route_local_ip: str = "",
     pub route_reason: str = "No permitted route. Choose a VPN tunnel or run the local test.",
     pub route_changed: str = "App started offline. No network activity.",
     pub interfaces: Vec<str> = [],
@@ -64,14 +102,26 @@ pub struct State {
     pub pending_name: str = "",
     pub pending_hash: str = "",
     pub pending_trackers: Vec<str> = [],
+    pub pending_peer_hints: u64 = 0,
+    pub pending_magnet_uri: str = "",
     pub settings: bloodswarm.storage.Settings = bloodswarm.storage.Settings {},
     pub import_msg: str = "",
     pub tested: bool = false,
+    pub search_field: ui.TextField = ui.TextField {},
+    pub search_query: str = "",
+    pub filter: u8 = 0,
+    pub sort_mode: u8 = 0,
+    pub sort_desc: bool = false,
+    pub confirm_delete_ix: i64 = -1,
+    pub history: Vec<u64> = [],
+    pub anim_tick: u64 = 0,
+    pub ticking: bool = false,
+    pub avail_bytes: u64 = 0,
+    pub avail_path: str = "",
 }
 
-priv fn magnet_msg(move ch: ui.FieldChange) -> Msg {
-    .MagnetChanged(ch.text.clone())
-}
+priv fn magnet_msg(move ch: ui.FieldChange) -> Msg { .MagnetChanged(ch.text.clone()) }
+priv fn search_msg(move ch: ui.FieldChange) -> Msg { .SearchChanged(ch.text.clone()) }
 
 fn state_word(j: Job) -> str {
     if j.kind == 1 { return "Completed (local test)" }
@@ -79,17 +129,31 @@ fn state_word(j: Job) -> str {
         1 => "Paused",
         2 => "Completed",
         3 => "Blocked: no route",
-        _ => "Stopped",
+        4 => "Queued",
+        5 => {
+            if j.kind == 2 { "Fetching metadata" }
+            else if j.rechecking { "Rechecking data" }
+            else { "Verifying / starting" }
+        }
+        6 => "Downloading",
+        7 => "Stalled (progress kept)",
+        8 => "Protection lost",
+        9 => "Failed (progress kept)",
+        _ => "Ready",
     }
 }
 
 fn route_word(r: u8) -> str {
     match r {
         3 => "Local test",
-        2 => "Bound",
+        2 => "Tunnel bound",
         1 => "Blocked",
         _ => "Offline",
     }
+}
+
+fn is_active(j: Job) -> bool {
+    j.worker_pid != 0
 }
 
 fn fmt_bytes(n: u64) -> str {
@@ -99,9 +163,7 @@ fn fmt_bytes(n: u64) -> str {
     "${n} B"
 }
 
-fn fmt_rate(bps: u64) -> str {
-    "${fmt_bytes(bps)}/s"
-}
+fn fmt_rate(bps: u64) -> str { "${fmt_bytes(bps)}/s" }
 
 fn job_remaining(j: Job) -> u64 {
     if j.download_total_bytes > j.verified_bytes { j.download_total_bytes - j.verified_bytes } else { 0 }
@@ -109,29 +171,88 @@ fn job_remaining(j: Job) -> u64 {
 
 fn job_eta(j: Job) -> str {
     if j.state == 2 { return "Complete" }
-    if j.pieces > 0 && j.verified >= j.pieces { return "Complete" }
+    if j.pieces > 0 && j.verified >= j.pieces && j.integrity_ok { return "Complete" }
     let rem = job_remaining(j)
-    if j.speed_bps > 0 && rem > 0 {
+    if j.state == 6 && j.speed_bps > 0 && rem > 0 {
         let secs = rem / j.speed_bps
         if secs >= 3600 { return "${secs / 3600}h ${(secs % 3600) / 60}m" }
         if secs >= 60 { return "${secs / 60}m ${secs % 60}s" }
         return "${secs}s"
     }
-    if j.kind == 1 && j.state == 2 { return "Complete" }
+    if is_active(j) && j.state == 5 { return "Verifying" }
     "Not active"
 }
 
 fn job_integrity(j: Job) -> str {
-    if j.pieces == 0 { return "No piece data" }
-    if j.state == 2 && j.verified >= j.pieces && j.integrity_ok { return "Verified: ${j.pieces} / ${j.pieces} pieces match metadata" }
-    if j.verified >= j.pieces && j.integrity_ok && j.pieces > 0 { return "Verified: ${j.verified} / ${j.pieces} pieces match metadata" }
+    if j.pieces == 0 { return "No piece data yet" }
+    if j.verified >= j.pieces && j.integrity_ok { return "Verified ${j.pieces} / ${j.pieces} pieces match metadata" }
     "Verified ${j.verified} / ${j.pieces} pieces"
 }
 
+fn job_progress_pct(j: Job) -> u32 {
+    if j.state == 2 && j.integrity_ok { return 1000u32 }
+    if j.download_total_bytes == 0 { return 0u32 }
+    let done = if j.verified_bytes > j.download_total_bytes { j.download_total_bytes } else { j.verified_bytes }
+    (done * 1000u64 / j.download_total_bytes).to_u32()
+}
+
+fn job_selected_count(j: Job) -> u64 {
+    let n: u64 = 0
+    for i in 0..j.files.len() {
+        if j.files[i].selected || j.kind > 0 { n += 1 }
+    }
+    n
+}
+
+fn job_selected_bytes(j: Job) -> u64 {
+    let n: u64 = 0
+    for i in 0..j.files.len() {
+        if j.files[i].selected || j.kind > 0 { n += j.files[i].length }
+    }
+    n
+}
+
+fn tag_word(t: str) -> str {
+    if t.len() == 0 || t == "none" { "none" } else { t.clone() }
+}
+
+fn next_tag(t: str) -> str {
+    if t == "keep" { "media" } else if t == "media" { "archive" } else if t == "archive" { "" } else { "keep" }
+}
+
+fn filter_label(f: u8) -> str {
+    match f {
+        1 => "Active",
+        2 => "Done",
+        3 => "Paused",
+        4 => "Private",
+        5 => "v2",
+        6 => "tag: keep",
+        7 => "tag: media",
+        8 => "tag: archive",
+        _ => "All",
+    }
+}
+
+fn sort_label(m: u8) -> str {
+    match m {
+        1 => "Name",
+        2 => "Size",
+        3 => "State",
+        4 => "Speed",
+        5 => "Remaining",
+        _ => "Queue",
+    }
+}
+
+fn priority_word(p: u8) -> str {
+    if p >= 3 { "High" } else if p == 1 { "Low" } else { "Normal" }
+}
+
 fn vpn_text(s: State) -> str {
-    if s.route == 2 { return "Bound to ${s.route_device}: SO_BINDTODEVICE + local bind, default route refused" }
+    if s.route == 2 { return "Bound to ${s.route_device} (${s.route_local_ip}): SO_BINDTODEVICE + local bind, revalidated every second" }
     if s.route == 3 { return "Local test: isolated socket pair, no network" }
-    if s.route == 1 { return "Blocked: route refused, no network activity" }
+    if s.route == 1 { return "Blocked / protection lost: no network traffic permitted" }
     "Offline: no network activity"
 }
 
@@ -143,7 +264,7 @@ fn payload_sent_total(s: State) -> u64 {
 
 fn current_speed_total(s: State) -> u64 {
     let total: u64 = 0
-    for i in 0..s.jobs.len() { total += s.jobs[i].speed_bps }
+    for i in 0..s.jobs.len() { if s.jobs[i].state == 6 { total += s.jobs[i].speed_bps } }
     total
 }
 
@@ -166,7 +287,15 @@ fn avg_speed_total(s: State) -> u64 {
 
 fn remaining_total(s: State) -> u64 {
     let total: u64 = 0
-    for i in 0..s.jobs.len() { total += job_remaining(s.jobs[i]) }
+    for i in 0..s.jobs.len() {
+        if s.jobs[i].state != 2 && s.jobs[i].kind != 1 { total += job_remaining(s.jobs[i]) }
+    }
+    total
+}
+
+fn active_sources_total(s: State) -> u64 {
+    let total: u64 = 0
+    for i in 0..s.jobs.len() { total += s.jobs[i].sources_active }
     total
 }
 
@@ -176,6 +305,12 @@ fn sources_used_total(s: State) -> u64 {
     total
 }
 
+fn active_jobs(s: State) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.jobs.len() { if is_active(s.jobs[i]) { n += 1 } }
+    n
+}
+
 fn trim_line(s: str) -> str {
     let b = std.bytes.of_str(s)
     let start: u64 = 0
@@ -183,6 +318,37 @@ fn trim_line(s: str) -> str {
     while start < end && (b[start] == ' ' || b[start] == '\n' || b[start] == '\r' || b[start] == '\t') { start += 1 }
     while end > start && (b[end - 1] == ' ' || b[end - 1] == '\n' || b[end - 1] == '\r' || b[end - 1] == '\t') { end -= 1 }
     std.text.from_utf8_lossy(b[start..end])
+}
+
+fn has_newline(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() { if b[i] == '\n' || b[i] == '\r' { return true } }
+    false
+}
+
+fn has(hay: str, needle: str) -> bool {
+    let h = std.bytes.of_str(hay)
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0 || h.len() < n.len() { return false }
+    let i: u64 = 0
+    while i + n.len() <= h.len() {
+        let ok = true
+        for j in 0..n.len() { if h[i + j] != n[j] { ok = false } }
+        if ok { return true }
+        i += 1
+    }
+    false
+}
+
+fn ascii_lower(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    let v = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(v.view_of())
 }
 
 fn mask_tracker(url: str) -> str {
@@ -229,6 +395,105 @@ fn strip_file_uri(arg: str) -> str {
     arg.clone()
 }
 
+fn hex_decode_str(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        let h = bloodswarm.metainfo.hex_val(b[i])
+        let l = bloodswarm.metainfo.hex_val(b[i + 1])
+        if h < 0 || l < 0 { break }
+        out.push_byte(((h << 4) | l).to_u8())
+        i += 2
+    }
+    let v = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+fn hex_encode_str(s: str) -> str {
+    bloodswarm.metainfo.to_hex(std.bytes.of_str(s))
+}
+
+fn decode_piece_map(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b = std.bytes.of_str(hex)
+    for i in 0..b.len() {
+        let v = bloodswarm.metainfo.hex_val(b[i])
+        if v >= 0 { out.push((v & 15).to_u8()) }
+    }
+    out
+}
+
+fn status_get(txt: str, key: str) -> str {
+    let b = std.bytes.of_str(txt)
+    let start: u64 = 0
+    let found = ""
+    let klen = std.bytes.of_str(key).len()
+    let kb = std.bytes.of_str(key)
+    for i in 0..b.len() + 1u64 {
+        if i == b.len() || b[i] == '\n' {
+            if i > start && i - start > klen + 1 {
+                let ok = b[start + klen] == '='
+                if ok {
+                    let mut_j = 0u64
+                    while mut_j < klen && b[start + mut_j] == kb[mut_j] { mut_j += 1 }
+                    if mut_j == klen {
+                        found = std.text.from_utf8_lossy(b[start + klen + 1..i])
+                    }
+                }
+            }
+            start = i + 1
+        }
+    }
+    found
+}
+
+fn status_u64(txt: str, key: str) -> u64 {
+    let s = status_get(txt, key)
+    let b = std.bytes.of_str(s)
+    if b.len() == 0 { return 0 }
+    let n: u64 = 0
+    for i in 0..b.len() {
+        if b[i] < '0' || b[i] > '9' { return n }
+        n = n * 10 + (b[i] - '0').to_u64()
+    }
+    n
+}
+
+fn status_lines(txt: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = std.bytes.of_str(txt)
+    let start: u64 = 0
+    let kb = std.bytes.of_str("${key}=")
+    for i in 0..b.len() + 1u64 {
+        if i == b.len() || b[i] == '\n' {
+            if i > start && i - start >= kb.len() {
+                let mut_j = 0u64
+                while mut_j < kb.len() && b[start + mut_j] == kb[mut_j] { mut_j += 1 }
+                if mut_j == kb.len() {
+                    out.push(std.text.from_utf8_lossy(b[start + kb.len()..i]))
+                }
+            }
+            start = i + 1
+        }
+    }
+    out
+}
+
+fn selection_digits(j: Job) -> str {
+    let out = std.bytes.Bytes.new()
+    let first = true
+    for i in 0..j.files.len() {
+        if !first { out.push_byte(',') }
+        first = false
+        let f = j.files[i]
+        let d: u8 = if f.selected { if f.priority >= 1 && f.priority <= 3 { f.priority } else { 2u8 } } else { 0u8 }
+        out.push_byte(48u8 + d)
+    }
+    let v = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(v.view_of())
+}
+
 // ---- System helpers (called only from service-providing roots) ----
 
 priv fn run_argv(program: str, move args: Vec<str>) -> str needs { std.sys.Process } {
@@ -237,149 +502,102 @@ priv fn run_argv(program: str, move args: Vec<str>) -> str needs { std.sys.Proce
     out.stdout
 }
 
-priv fn pick_torrent_path() -> str needs { std.sys.Process, std.sys.Env } {
+priv fn pick_torrent_paths() -> Vec<str> needs { std.sys.Process, std.sys.Env } {
     let args: Vec<str> = []
     args.push("--getopenfilename")
     args.push(bloodswarm.storage.home_dir())
     args.push("*.torrent|Torrent files")
+    args.push("--multiple")
+    args.push("--separate-output")
+    let out = run_argv("kdialog", args)
+    let res: Vec<str> = []
+    let b = std.bytes.of_str(out)
+    let start: u64 = 0
+    for i in 0..b.len() + 1u64 {
+        if i == b.len() || b[i] == '\n' {
+            let line = trim_line(std.text.from_utf8_lossy(b[start..i]))
+            if line.len() > 0 { res.push(line) }
+            start = i + 1
+        }
+    }
+    res
+}
+
+priv fn pick_folder(current: str) -> str needs { std.sys.Process, std.sys.Env } {
+    let args: Vec<str> = []
+    args.push("--getexistingdirectory")
+    args.push(if current.len() > 0 { current.clone() } else { bloodswarm.storage.home_dir() })
     trim_line(run_argv("kdialog", args))
 }
 
-priv fn interface_list() -> Vec<str> needs { std.sys.Process } {
+priv fn env_text(name: str) -> str needs { std.sys.Env } {
+    try { std.os.env(name)? } catch { _ => "" }
+}
+
+priv fn display_path(p: str) -> str needs { std.sys.Env } {
+    let home = bloodswarm.storage.home_dir()
+    let pb = std.bytes.of_str(p)
+    let hb = std.bytes.of_str(home)
+    if hb.len() > 0 && pb.len() >= hb.len() {
+        let ok = true
+        for i in 0..hb.len() { if pb[i] != hb[i] { ok = false } }
+        if ok { return "~${std.text.from_utf8_lossy(pb[hb.len()..pb.len()])}" }
+    }
+    p.clone()
+}
+
+priv fn available_bytes(path: str) -> u64 needs { std.sys.Process } {
+    if path.len() == 0 { return 0 }
     let args: Vec<str> = []
-    args.push("-o")
-    args.push("link")
-    args.push("show")
-    args.push("up")
-    let out = run_argv("ip", args)
+    args.push("-B1")
+    args.push("--output=avail")
+    args.push(path.clone())
+    let out = run_argv("df", args)
     let b = std.bytes.of_str(out)
-    let names: Vec<str> = []
     let start: u64 = 0
+    let last: u64 = 0
     for i in 0..b.len() + 1u64 {
         if i == b.len() || b[i] == '\n' {
             if i > start {
-                // Lines look like "2: enp34s0: <BROADCAST,...>".
-                let line = b[start..i]
-                let c1: u64 = 0xFFFF_FFFF_FFFF_FFFF
-                for k in 0..line.len() {
-                    if line[k] == ':' && c1 == 0xFFFF_FFFF_FFFF_FFFF { c1 = k }
-                }
-                if c1 != 0xFFFF_FFFF_FFFF_FFFF && c1 + 2 < line.len() {
-                    let s = c1 + 2
-                    let end_pos: u64 = line.len()
-                    for k in s..line.len() {
-                        if line[k] == ':' || line[k] == '@' || line[k] == ' ' { end_pos = k; break }
+                let line = trim_line(std.text.from_utf8_lossy(b[start..i]))
+                if line.len() > 0 && line.len() < 20 {
+                    let mut_num = true
+                    let n: u64 = 0
+                    for k in 0..line.len() {
+                        let c = std.bytes.of_str(line)[k]
+                        if c < '0' || c > '9' { mut_num = false }
+                        else { n = n * 10 + (c - '0').to_u64() }
                     }
-                    if end_pos > s && end_pos - s <= 15 {
-                        let nm = std.text.from_utf8_lossy(line[s..end_pos])
-                        if nm != "lo" {
-                            let dup_found = false
-                            for d in 0..names.len() { if names[d] == nm { dup_found = true } }
-                            if !dup_found { names.push(nm.clone()) }
-                        }
-                    }
+                    if mut_num { last = n }
                 }
             }
             start = i + 1
         }
     }
-    names
+    last
 }
 
-priv fn default_route_iface() -> str needs { std.sys.Fs } {
-    let txt = bloodswarm.storage.read_text_limited("/proc/net/route", 65_536)
-    let b = std.bytes.of_str(txt)
-    let start: u64 = 0
-    for i in 0..b.len() + 1u64 {
-        if i == b.len() || b[i] == '\n' {
-            if i > start {
-                let line = b[start..i]
-                // iface <ws> dest ...  with dest 00000000 meaning default route.
-                let p: u64 = 0
-                while p < line.len() && line[p] != ' ' && line[p] != '\t' { p += 1 }
-                let iface = std.text.from_utf8_lossy(line[0..p])
-                while p < line.len() && (line[p] == ' ' || line[p] == '\t') { p += 1 }
-                let ds = p
-                while p < line.len() && line[p] != ' ' && line[p] != '\t' { p += 1 }
-                let dest = std.text.from_utf8_lossy(line[ds..p])
-                if iface != "Iface" && dest == "00000000" && iface.len() > 0 { return iface }
-            }
-            start = i + 1
-        }
-    }
-    ""
+priv fn refresh_available(mut s: State) needs { std.sys.Process } {
+    let p = if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() && s.jobs[s.selected.to_u64()].dest.len() > 0 {
+        s.jobs[s.selected.to_u64()].dest.clone()
+    } else { s.settings.destination.clone() }
+    s.avail_path = p.clone()
+    s.avail_bytes = available_bytes(p)
 }
 
-priv fn parse_inet(out: str) -> (bool, [u8; 4]) {
-    let ip: [u8; 4] = [0, 0, 0, 0]
-    let b = std.bytes.of_str(out)
-    let tag = std.bytes.of_str(" inet ")
-    let at: u64 = 0xFFFF_FFFF_FFFF_FFFF
-    for i in 0..b.len() + 1u64 {
-        if i + 6 <= b.len() && b[i] == tag[0] && b[i + 1] == tag[1] && b[i + 2] == tag[2] && b[i + 3] == tag[3] && b[i + 4] == tag[4] && b[i + 5] == tag[5] {
-            at = i + 6
-            break
+priv fn spawn_detached(program: str, move args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.Command { program: program.clone(), args, cwd: "", env: .None, stdout: .Null, stderr: .Null, timeout_ns: 0, raw_win_args: .None }
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false, detached: true }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { _ => return false }
+    let det = std.sys.IoChild.detach(move child)
+    match det {
+        .Ok { value: _ } => true,
+        .Err { error: e } => {
+            let err = e
+            std.sys.IoChild.abort(move err.child)
+            false
         }
     }
-    if at == 0xFFFF_FFFF_FFFF_FFFF { return (false, ip) }
-    let oct: u64 = 0
-    let cur: u32 = 0
-    let digits: u32 = 0
-    let i = at
-    while i < b.len() {
-        let c = b[i]
-        if c >= '0' && c <= '9' {
-            cur = cur * 10 + (c - '0').to_u32()
-            digits += 1
-            if digits > 3 || cur > 255 { return (false, ip) }
-            i += 1
-        } else if c == '.' || c == '/' || c == ' ' {
-            if oct >= 4 || digits == 0 { return (false, ip) }
-            ip[oct] = cur.to_u8()
-            oct += 1
-            if c != '.' { break }
-            cur = 0
-            digits = 0
-            i += 1
-            if oct == 4 { break }
-        } else {
-            break
-        }
-    }
-    if oct != 4 { return (false, ip) }
-    (true, ip)
-}
-
-priv fn validate_interface(name: str) -> (bool, str) needs { std.sys.Process, std.sys.Fs, bloodswarm.native.NetSys } {
-    if name == "lo" { return (false, "Loopback is not a VPN tunnel.") }
-    let dr = default_route_iface()
-    if dr.len() > 0 && dr == name {
-        return (false, "${name} carries the default route. A tunnel route is required; the default route is never used.")
-    }
-    let args: Vec<str> = []
-    args.push("-4")
-    args.push("-o")
-    args.push("addr")
-    args.push("show")
-    args.push("dev")
-    args.push(name.clone())
-    let out = run_argv("ip", args)
-    let parsed = parse_inet(out)
-    if !parsed.0 {
-        return (false, "No IPv4 address on ${name}. IPv6 is blocked because it cannot be confined to the tunnel.")
-    }
-    let ip = parsed.1
-    let fd = try { bloodswarm.native.tcp_socket()? } catch { _ => { return (false, "Could not create a test socket.") } }
-    let bound = try { bloodswarm.native.bind_addr(fd, bloodswarm.native.sockaddr_v4(ip, 0))?; true } catch { _ => false }
-    if !bound {
-        bloodswarm.native.close_fd(fd)
-        return (false, "The kernel refused to bind a socket to ${name}.")
-    }
-    let la = try { bloodswarm.native.local_addr(fd)? } catch { _ => { bloodswarm.native.close_fd(fd); return (false, "Could not read back the bound address.") } }
-    bloodswarm.native.close_fd(fd)
-    let ok_ip = la.0 == 2u16 && la.2[0] == ip[0] && la.2[1] == ip[1] && la.2[2] == ip[2] && la.2[3] == ip[3]
-    if !ok_ip { return (false, "Bound address check failed for ${name}.") }
-    (true, "Bound: a test socket bound to ${name} (${ip[0]}.${ip[1]}.${ip[2]}.${ip[3]}). The public exit address is not proven.")
 }
 
 // ---- Jobs and persistence ----
@@ -390,8 +608,18 @@ priv fn mask_trackers(t: bloodswarm.metainfo.Torrent) -> Vec<str> {
     out
 }
 
+priv fn masked_groups(groups: Vec<Vec<str>>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for gi in 0..groups.len() {
+        let g: Vec<str> = []
+        for i in 0..groups[gi].len() { g.push(mask_tracker(groups[gi][i])) }
+        if g.len() > 0 { out.push(g) }
+    }
+    out
+}
+
 priv fn job_from_torrent(t: bloodswarm.metainfo.Torrent, persist_id: str) -> Job {
-    let j = Job { name: t.name.clone(), persist_id: persist_id.clone(), kind: 0,
+    let j = Job { name: t.name.clone(), persist_id: persist_id.clone(), work_key: persist_id.clone(), kind: 0,
         size: t.total_length, pieces: t.piece_count, piece_length: t.piece_length,
         is_private: t.is_private, has_v1: t.has_v1, has_v2: t.has_v2,
         download_total_bytes: t.total_length }
@@ -401,13 +629,21 @@ priv fn job_from_torrent(t: bloodswarm.metainfo.Torrent, persist_id: str) -> Job
         j.info_hash = bloodswarm.metainfo.to_hex(t.info_hash_v2[0..20])
     }
     for i in 0..t.files.len() {
-        if !t.files[i].is_pad { j.files.push(FileView { path: t.files[i].path.clone(), length: t.files[i].length }) }
+        if !t.files[i].is_pad {
+            j.files.push(FileView { path: t.files[i].path.clone(), length: t.files[i].length, selected: true, priority: 2 })
+        }
     }
     j.trackers = mask_trackers(t)
+    j.tracker_groups = masked_groups(t.tracker_tiers)
+    if j.tracker_groups.len() == 0 && t.trackers.len() > 0 {
+        let one: Vec<str> = []
+        for i in 0..t.trackers.len() { one.push(mask_tracker(t.trackers[i])) }
+        j.tracker_groups.push(one)
+    }
     if t.is_private {
-        j.detail = "Private torrent (BEP 27). Public discovery is never used."
+        j.detail = "Private torrent (BEP 27): public discovery is permanently disabled."
     } else {
-        j.detail = "Download-only library entry. Starting a transfer requires a bound tunnel route. Uploads and seeding are permanently disabled."
+        j.detail = "Download-only library entry. Starting verifies local data, validates the tunnel and downloads. Uploads and seeding are never available."
     }
     j
 }
@@ -422,9 +658,12 @@ priv fn sync_library(s: State) needs { std.sys.Env, std.sys.Fs, bloodswarm.nativ
     let out = std.bytes.Bytes.new()
     for i in 0..s.jobs.len() {
         let j = s.jobs[i]
-        if j.persist_id.len() > 0 {
-            let pv = if j.state == 1 || j.state == 0 { "0" } else { "1" }
-            out.push_str("${j.persist_id}|${pv}\n")
+        if j.persist_id.len() > 0 && !j.local {
+            let pv = if j.state == 2 { "2" } else if j.state == 1 { "1" } else { "0" }
+            let tag = tag_word(j.tag)
+            let dest_hex = hex_encode_str(j.dest)
+            let sel = selection_digits(j)
+            out.push_str("${j.persist_id}|${pv}|${tag}|${dest_hex}|${sel}\n")
         }
     }
     let v = std.bytes.Bytes.into_vec(move out)
@@ -436,13 +675,13 @@ priv fn sync_library(s: State) needs { std.sys.Env, std.sys.Fs, bloodswarm.nativ
     let _ = bloodswarm.storage.save_library_index(txt)
 }
 
-priv fn add_torrent_path(path: str, mut s: State) needs { std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys, bloodswarm.native.CryptoSys } {
-    let bytes = bloodswarm.storage.read_bytes_limited(path, 8 * 1024 * 1024)
+priv fn add_torrent_path(path: str, mut s: State) needs { std.sys.Process, std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys, bloodswarm.native.CryptoSys } {
+    let bytes = bloodswarm.storage.read_bytes_limited(path, 32 * 1024 * 1024)
     if bytes.len() == 0 {
         s.import_msg = "Could not read the selected .torrent file."
         return
     }
-    let parsed = try { bloodswarm.metainfo.parse(move bytes)? } catch { e => { s.import_msg = bloodswarm.metainfo.MetaError.text(e); return } }
+    let parsed = try { bloodswarm.metainfo.parse(move bytes.clone())? } catch { e => { s.import_msg = "Torrent error: ${bloodswarm.metainfo.MetaError.text(e)}"; return } }
     let id = persist_id_for(parsed)
     for i in 0..s.jobs.len() {
         if s.jobs[i].persist_id == id && s.jobs[i].persist_id.len() > 0 {
@@ -452,15 +691,29 @@ priv fn add_torrent_path(path: str, mut s: State) needs { std.sys.Env, std.sys.F
         }
     }
     let j = job_from_torrent(parsed, id.clone())
+    j.dest = s.settings.destination.clone()
+    let dir = bloodswarm.storage.job_dir(id.clone())
+    let _ = bloodswarm.native.mkdir_p(dir.clone())
     if !s.settings.session_only {
-        let bytes2 = bloodswarm.storage.read_bytes_limited(path, 8 * 1024 * 1024)
-        let stored = bloodswarm.storage.store_torrent(id, bytes2.view_of())
-        if !stored { s.import_msg = "Torrent added, but private state storage failed." }
+        let stored = bloodswarm.storage.store_torrent(id, bytes.view_of())
+        if stored {
+            j.torrent_path = bloodswarm.storage.torrent_store_path(id)
+        } else {
+            s.import_msg = "Torrent added, but private state storage failed."
+        }
+    }
+    if j.torrent_path.len() == 0 {
+        let src = "${dir}/source.torrent"
+        let _ = try { std.sys.Fs.write_atomic(src.clone(), bytes.view_of())?; true } catch { _ => false }
+        let _ = bloodswarm.native.chmod_file_private(src.clone())
+        j.torrent_path = src
     }
     s.jobs.push(j)
     s.selected = (s.jobs.len() - 1).to_i64()
     s.tab = 0
+    s.import_msg = "Added ${s.jobs[s.jobs.len() - 1].name}. Choose files, select a tunnel, then Start."
     sync_library(s)
+    refresh_available(mut s)
 }
 
 priv fn restore_library(mut s: State) needs { std.sys.Env, std.sys.Fs, bloodswarm.native.CryptoSys, bloodswarm.native.NetSys } {
@@ -472,20 +725,55 @@ priv fn restore_library(mut s: State) needs { std.sys.Env, std.sys.Fs, bloodswar
         if i == b.len() || b[i] == '\n' {
             if i > start {
                 let line = std.text.from_utf8_lossy(b[start..i])
+                let fields: Vec<str> = []
                 let lb = std.bytes.of_str(line)
-                let bar_pos: u64 = 0xFFFF_FFFF_FFFF_FFFF
-                for k in 0..lb.len() {
-                    if lb[k] == '|' && bar_pos == 0xFFFF_FFFF_FFFF_FFFF { bar_pos = k }
+                let fs: u64 = 0
+                for k in 0..lb.len() + 1u64 {
+                    if k == lb.len() || lb[k] == '|' {
+                        fields.push(std.text.from_utf8_lossy(lb[fs..k]))
+                        fs = k + 1
+                    }
                 }
-                if bar_pos != 0xFFFF_FFFF_FFFF_FFFF && bar_pos > 0 && bar_pos <= 128 {
-                    let id = std.text.from_utf8_lossy(lb[0..bar_pos])
-                    let paused_s = std.text.from_utf8_lossy(lb[bar_pos + 1..lb.len()])
-                    let path = bloodswarm.storage.torrent_store_path(id)
-                    let raw = bloodswarm.storage.read_bytes_limited(path, 8 * 1024 * 1024)
+                if fields.len() >= 2 && fields[0].len() > 0 && fields[0].len() <= 128 {
+                    let id = fields[0]
+                    let pv = fields[1]
+                    let path = bloodswarm.storage.torrent_store_path(id.clone())
+                    let raw = bloodswarm.storage.read_bytes_limited(path.clone(), 16 * 1024 * 1024)
                     if raw.len() > 0 {
                         let parsed = try { bloodswarm.metainfo.parse(move raw)? } catch { _ => continue }
                         let j = job_from_torrent(parsed, id.clone())
-                        j.state = if paused_s == "1" { 1 } else { 0 }
+                        j.torrent_path = path
+                        j.dest = s.settings.destination.clone()
+                        if fields.len() >= 3 { j.tag = if fields[2] == "none" { "" } else { fields[2].clone() } }
+                        if fields.len() >= 4 && fields[3].len() > 0 {
+                            let d = hex_decode_str(fields[3])
+                            if d.len() > 0 && !has_newline(d.clone()) { j.dest = d }
+                        }
+                        if fields.len() >= 5 {
+                            let mut_fi: u64 = 0
+                            for fi in 0..j.files.len() {
+                                let d = fields[4].byte(fi)
+                                if d >= '0' && d <= '9' {
+                                    let v = d - '0'
+                                    if v == 0 { j.files[fi].selected = false; j.files[fi].priority = 2u8 }
+                                    else { j.files[fi].selected = true; j.files[fi].priority = if v > 3 { 3u8 } else { v } }
+                                }
+                                mut_fi += 1
+                            }
+                        }
+                        if pv == "2" {
+                            j.state = 2
+                            j.verified = j.pieces
+                            j.verified_bytes = j.download_total_bytes
+                            j.integrity_ok = true
+                            j.detail = "Completed library entry (restored). Use Force recheck to verify local files; startup stays offline."
+                        } else if pv == "1" {
+                            j.state = 1
+                            j.detail = "Restored paused entry. Verified pieces are rechecked before resume."
+                        } else {
+                            j.state = 0
+                            j.detail = "Restored entry. Start validates the tunnel and rechecks partial pieces before network use."
+                        }
                         s.jobs.push(j)
                     }
                 }
@@ -495,114 +783,313 @@ priv fn restore_library(mut s: State) needs { std.sys.Env, std.sys.Fs, bloodswar
     }
 }
 
-priv fn env_text(name: str) -> str needs { std.sys.Env } {
-    try { std.os.env(name)? } catch { _ => "" }
+// ---- Worker orchestration ----
+
+priv fn job_dir(j: Job) -> str needs { std.sys.Env } {
+    bloodswarm.storage.job_dir(j.work_key.clone())
 }
 
-priv fn display_path(p: str) -> str needs { std.sys.Env } {
-    let home = bloodswarm.storage.home_dir()
-    let pb = std.bytes.of_str(p)
-    let hb = std.bytes.of_str(home)
-    if hb.len() > 0 && pb.len() >= hb.len() {
-        let mut_ok = true
-        for i in 0..hb.len() {
-            if pb[i] != hb[i] { mut_ok = false }
-        }
-        if mut_ok {
-            return "~${std.text.from_utf8_lossy(pb[hb.len()..pb.len()])}"
-        }
-    }
-    p.clone()
+priv fn write_request_file(dir: str, text: str) -> bool needs { std.sys.Fs, bloodswarm.native.NetSys } {
+    let path = "${dir}/request.txt"
+    let ok = try { std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(text).view_of())?; true } catch { _ => false }
+    if ok { let _ = bloodswarm.native.chmod_file_private(path) }
+    ok
 }
 
-priv fn run_local_test(mut s: State, hybrid: bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Threads, bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Clock } {
-    s.screen = .Main
-    s.route = 3
-    s.route_device = "socketpair (AF_UNIX, isolated)"
-    s.route_changed = "User started the local test"
-    s.route_reason = "Local test running: isolated peers, generated file, temporary destination."
-    let r = bloodswarm.localtest.run(hybrid)
-    s.tested = true
-    if r.ok {
-        let j = Job { name: bloodswarm.localtest.TEST_NAME, kind: 1, state: 2, size: r.bytes, pieces: r.pieces, verified: r.pieces, piece_length: bloodswarm.localtest.TEST_PIECE_LEN, sha256: r.sha256.clone(), local: true, detail: "Real download over a private socket pair, verified against piece hashes. Upload requests were refused; temporary destination cleaned up." }
-        j.speed_bps = 0
-        j.peak_bps = r.peak_speed_bps
-        j.avg_bps = r.avg_speed_bps
-        j.downloaded_bytes = r.bytes
-        j.verified_bytes = r.bytes
-        j.download_total_bytes = r.bytes
-        j.elapsed_ms = r.elapsed_ms
-        j.sources_used = 1
-        j.refused_requests = r.refusal_requests
-        j.payload_sent_bytes = r.payload_sent_bytes
-        j.integrity_ok = true
-        let fv = FileView { path: bloodswarm.localtest.TEST_NAME, length: r.bytes }
-        j.files.push(fv)
-        j.info_hash = "local-test-session"
-        let tag: str = if r.hybrid { "Hybrid v1+v2" } else { "BitTorrent v1" }
-        s.jobs.push(j)
-        s.selected = (s.jobs.len() - 1).to_i64()
-        s.tab = 2
-        s.inspector_open = true
-        s.route_reason = "Local test session: ${r.pieces} pieces, ${r.bytes} bytes downloaded and verified (${tag}). Upload requests refused; payload sent ${r.payload_sent_bytes} B. No public announce, no listener, no outside access. Temporary destination cleaned up."
-        s.route_changed = "Local test session complete"
-    } else {
-        s.route = 1
-        s.route_reason = "Local test failed: ${r.detail}"
-        s.route_changed = "Local test failed"
+priv fn spawn_worker_process(dir: str) -> (bool, u32) needs { std.sys.Process } {
+    let args: Vec<str> = []
+    args.push(bloodswarm.worker.FLAG.clone())
+    args.push(dir.clone())
+    let cmd = std.sys.Command { program: "/proc/self/exe", args, cwd: "", env: .None, stdout: .Null, stderr: .Null, timeout_ns: 0, raw_win_args: .None }
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false, detached: true }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { _ => return (false, 0u32) }
+    let pid = child.pid()
+    let det = std.sys.IoChild.detach(move child)
+    match det {
+        .Ok { value: _ } => (true, pid),
+        .Err { error: e } => {
+            let err = e
+            std.sys.IoChild.abort(move err.child)
+            (false, 0u32)
+        }
     }
 }
 
-priv fn start_download(mut s: State, ix: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Clock } {
+priv fn launch_worker(mut s: State, ix: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys } {
+    if ix >= s.jobs.len() { return }
+    let j = s.jobs[ix].clone()
+    if j.local || j.worker_pid != 0 { return }
     if s.route != 2 {
         s.jobs[ix].state = 3
-        s.jobs[ix].detail = "Blocked: no permitted route. Choose a VPN tunnel in Choose VPN."
+        s.jobs[ix].detail = "Blocked: no bound tunnel route. Choose a tunnel in Choose VPN."
         s.import_msg = "Download blocked: no permitted tunnel route."
         return
     }
-    let id = s.jobs[ix].persist_id.clone()
-    let raw = bloodswarm.storage.read_bytes_limited(bloodswarm.storage.torrent_store_path(id), 8 * 1024 * 1024)
-    if raw.len() == 0 {
-        s.jobs[ix].detail = "Torrent metadata is not available in private state; import the .torrent again."
-        s.import_msg = "Could not load torrent metadata."
+    let maxc: u64 = if s.settings.max_concurrent >= 1 && s.settings.max_concurrent <= 4 { s.settings.max_concurrent } else { 2 }
+    if active_jobs(s) >= maxc {
+        s.jobs[ix].state = 4
+        s.jobs[ix].detail = "Queued: waiting for a free download slot (limit ${maxc}). Use Move up/down to change queue order."
         return
     }
-    let t = try { bloodswarm.metainfo.parse(move raw)? } catch { e => { s.jobs[ix].detail = "Torrent metadata error: ${bloodswarm.metainfo.MetaError.text(e)}"; s.import_msg = "Torrent metadata error."; return } }
-    let selected: Vec<bool> = []
-    for fi in 0..t.files.len() { selected.push(!t.files[fi].is_pad) }
-    let policy = bloodswarm.engine.Policy { test_mode: false, device: s.route_device.clone(), local_ip: "", allow_http: false, allow_private: false }
-    let cfg = bloodswarm.engine.Config { torrent: t, destination: s.settings.destination.clone(), selected, policy, extra_peers: [], trackers: [], max_peers: 24, max_duration_ms: 600_000 }
-    s.jobs[ix].speed_bps = 0
-    s.jobs[ix].detail = "Downloading on bound route ${s.route_device}. Download-only; no upload path."
-    s.import_msg = "Downloading on ${s.route_device}..."
-    let r = bloodswarm.engine.download(cfg)
-    s.jobs[ix].peak_bps = r.peak_speed_bps
-    s.jobs[ix].avg_bps = r.avg_speed_bps
-    s.jobs[ix].downloaded_bytes += r.downloaded_bytes
-    s.jobs[ix].verified_bytes = r.verified_bytes
-    s.jobs[ix].download_total_bytes = r.total_download_bytes
-    s.jobs[ix].elapsed_ms += r.elapsed_ms
-    s.jobs[ix].sources_used = r.peers_connected
-    s.jobs[ix].refused_requests += r.refused_requests
-    s.jobs[ix].payload_sent_bytes += r.payload_sent_bytes
-    s.jobs[ix].completed_reported = r.completed_event_reported
-    s.jobs[ix].verified = r.pieces_verified
-    if r.pieces_selected > 0 { s.jobs[ix].pieces = r.pieces_selected }
-    s.jobs[ix].integrity_ok = r.ok
-    if r.ok {
-        s.jobs[ix].state = 2
-        s.jobs[ix].detail = "Completed: verified, finalized, peer connections closed, tracker completion reported with uploaded=0. Never seeds."
-        s.import_msg = "Download complete: ${s.jobs[ix].name}"
-    } else {
-        if r.state == 0 { s.jobs[ix].state = 3 } else { s.jobs[ix].state = 0 }
-        let err = r.error.clone()
-        s.jobs[ix].detail = "Download stopped: ${err}"
-        s.import_msg = "Download stopped: ${err}"
+    if j.torrent_path.len() == 0 && j.kind == 0 {
+        s.jobs[ix].state = 9
+        s.jobs[ix].detail = "Torrent metadata is not available; import the .torrent again."
+        return
     }
+    if j.kind == 2 && j.magnet_uri.len() == 0 {
+        s.jobs[ix].state = 9
+        s.jobs[ix].detail = "Magnet link is not available; paste it again."
+        return
+    }
+    let dir = bloodswarm.storage.job_dir(j.work_key.clone())
+    if !bloodswarm.native.mkdir_p(dir.clone()) {
+        s.jobs[ix].state = 9
+        s.jobs[ix].detail = "Could not create private worker directory."
+        return
+    }
+    let _ = bloodswarm.native.chmod_private(dir.clone())
+    let _ = bloodswarm.native.unlink_path("${dir}/cancel")
+    let _ = bloodswarm.native.unlink_path("${dir}/status.txt")
+    let _ = bloodswarm.native.unlink_path("${dir}/worker_done")
+    let req = std.bytes.Bytes.new()
+    if j.kind == 2 {
+        req.push_str("mode=metadata\n")
+        req.push_str("magnet=${j.magnet_uri}\n")
+        req.push_str("dest=${j.dest}\n")
+    } else {
+        let mode = if j.rechecking { "recheck" } else { "download" }
+        req.push_str("mode=${mode}\n")
+        req.push_str("torrent_path=${j.torrent_path}\n")
+        req.push_str("dest=${j.dest}\n")
+        req.push_str("selected=\n")
+        req.push_str("priority=${selection_digits(j)}\n")
+        req.push_str("max_peers=24\n")
+        req.push_str("inactivity_ms=60000\n")
+    }
+    req.push_str("device=${s.route_device}\n")
+    req.push_str("local_ip=${s.route_local_ip}\n")
+    let reqv = std.bytes.Bytes.into_vec(move req)
+    let reqtxt = std.text.from_utf8_lossy(reqv.view_of())
+    if !write_request_file(dir.clone(), reqtxt) {
+        s.jobs[ix].state = 9
+        s.jobs[ix].detail = "Could not write private worker request."
+        return
+    }
+    let (ok, pid) = spawn_worker_process(dir)
+    if !ok {
+        s.jobs[ix].state = 9
+        s.jobs[ix].detail = "Could not start background worker process."
+        s.import_msg = "Background worker failed to start."
+        return
+    }
+    s.jobs[ix].worker_pid = pid
+    s.jobs[ix].stop_mode = 0
+    s.jobs[ix].speed_bps = 0
+    s.jobs[ix].sources_active = 0
+    if j.kind == 2 {
+        s.jobs[ix].state = 5
+        s.jobs[ix].detail = "Retrieving metadata over BEP 10/BEP 9 (handshake + request only; metadata is never served)."
+    } else if j.rechecking {
+        s.jobs[ix].state = 5
+        s.jobs[ix].detail = "Rechecking local data against piece hashes (no network activity)."
+    } else {
+        s.jobs[ix].state = 5
+        s.jobs[ix].detail = "Background worker started: validating tunnel, rechecking partial pieces, then downloading."
+    }
+}
+
+priv fn write_cancel(j: Job) needs { std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys } {
+    let dir = bloodswarm.storage.job_dir(j.work_key.clone())
+    let _ = bloodswarm.native.mkdir_p(dir.clone())
+    let p = "${dir}/cancel"
+    let _ = try { std.sys.Fs.write_atomic(p, std.bytes.of_str("1").view_of())?; true } catch { _ => false }
+}
+
+priv fn pump_queue(mut s: State) needs { std.sys.Process, std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys } {
+    if s.route != 2 { return }
+    let maxc: u64 = if s.settings.max_concurrent >= 1 && s.settings.max_concurrent <= 4 { s.settings.max_concurrent } else { 2 }
+    let mut_again = true
+    while mut_again {
+        mut_again = false
+        if active_jobs(s) >= maxc { break }
+        let pick: u64 = 0xFFFF_FFFF_FFFF_FFFF
+        for i in 0..s.jobs.len() {
+            if pick == 0xFFFF_FFFF_FFFF_FFFF && s.jobs[i].state == 4 && !s.jobs[i].local {
+                pick = i
+                break
+            }
+        }
+        if pick == 0xFFFF_FFFF_FFFF_FFFF { break }
+        launch_worker(mut s, pick)
+        if s.jobs[pick].worker_pid != 0 { mut_again = true }
+    }
+}
+
+priv fn cleanup_job_dir(j: Job) needs { std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys } {
+    let dir = bloodswarm.storage.job_dir(j.work_key.clone())
+    let _ = bloodswarm.native.unlink_path("${dir}/request.txt")
+    let _ = bloodswarm.native.unlink_path("${dir}/status.txt")
+    let _ = bloodswarm.native.unlink_path("${dir}/cancel")
+    let _ = bloodswarm.native.unlink_path("${dir}/worker_done")
+    let _ = bloodswarm.native.unlink_path("${dir}/fetched.torrent")
+    let _ = bloodswarm.native.unlink_path("${dir}/source.torrent")
+    let _ = bloodswarm.native.rmdir_path(dir)
+}
+
+priv fn remove_job_now(mut s: State, ix: u64) needs { std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys } {
+    if ix >= s.jobs.len() { return }
+    let id = s.jobs[ix].persist_id.clone()
+    if id.len() > 0 {
+        let _ = bloodswarm.native.unlink_path(bloodswarm.storage.torrent_store_path(id));
+    }
+    cleanup_job_dir(s.jobs[ix])
+    let kept: Vec<Job> = []
+    for k in 0..s.jobs.len() { if k != ix { kept.push(s.jobs[k].clone()) } }
+    s.jobs = kept
+    if s.jobs.len() == 0 { s.selected = -1 }
+    else if ix >= s.jobs.len() { s.selected = (s.jobs.len() - 1).to_i64() }
+    s.import_msg = "Removed from library. Downloaded files were kept."
     sync_library(s)
 }
 
-// ---- Interface ----
+priv fn delete_downloaded_files(mut s: State, ix: u64) needs { std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys } {
+    if ix >= s.jobs.len() { return }
+    let j = s.jobs[ix]
+    let suffix = if j.info_hash.len() >= 16 { j.info_hash[0..16].clone() } else { "" }
+    let part_dir = "${j.dest}/.bloodswarm-partial-${suffix}"
+    for fi in 0..j.files.len() {
+        let f = j.files[fi]
+        let rel = f.path.clone()
+        let final_path = "${j.dest}/${rel}"
+        let _ = bloodswarm.native.unlink_path(final_path)
+        if suffix.len() > 0 {
+            let pp = "${part_dir}/${rel}"
+            let _ = bloodswarm.native.unlink_path(pp)
+            let pb = std.bytes.of_str(rel)
+            let mut_k = pb.len()
+            while mut_k > 0 {
+                if pb[mut_k - 1] == '/' {
+                    let sub = std.text.from_utf8_lossy(pb[0..mut_k - 1])
+                    let _ = bloodswarm.native.rmdir_path("${part_dir}/${sub}")
+                }
+                mut_k -= 1
+            }
+        }
+    }
+    if suffix.len() > 0 { let _ = bloodswarm.native.rmdir_path(part_dir) }
+    let name = j.name.clone()
+    remove_job_now(mut s, ix)
+    s.import_msg = "Deleted downloaded files for ${name} and removed the entry. Unrelated files were kept."
+}
+
+priv fn convert_metadata_job(mut s: State, ix: u64) needs { std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys, bloodswarm.native.CryptoSys } {
+    let j = s.jobs[ix]
+    let dir = bloodswarm.storage.job_dir(j.work_key.clone())
+    let raw = bloodswarm.storage.read_bytes_limited("${dir}/fetched.torrent", 32 * 1024 * 1024)
+    if raw.len() == 0 {
+        s.jobs[ix].state = 9
+        s.jobs[ix].detail = "Metadata fetch reported success, but the fetched torrent file is unreadable."
+        s.jobs[ix].worker_pid = 0
+        return
+    }
+    let parsed = try { bloodswarm.metainfo.parse(move raw.clone())? } catch { e => {
+        s.jobs[ix].state = 9
+        s.jobs[ix].detail = "Fetched metadata failed structural validation: ${bloodswarm.metainfo.MetaError.text(e)}"
+        s.jobs[ix].worker_pid = 0
+        return
+    } }
+    let id = persist_id_for(parsed)
+    for k in 0..s.jobs.len() {
+        if k != ix && s.jobs[k].persist_id == id && s.jobs[k].persist_id.len() > 0 {
+            s.jobs[ix].state = 9
+            s.jobs[ix].detail = "This torrent is already in the library; fetched metadata discarded."
+            s.jobs[ix].worker_pid = 0
+            return
+        }
+    }
+    let conv = job_from_torrent(parsed, id.clone())
+    s.jobs[ix].kind = 0
+    s.jobs[ix].persist_id = id.clone()
+    s.jobs[ix].info_hash = conv.info_hash.clone()
+    s.jobs[ix].name = conv.name.clone()
+    s.jobs[ix].size = conv.size
+    s.jobs[ix].pieces = conv.pieces
+    s.jobs[ix].piece_length = conv.piece_length
+    s.jobs[ix].files = conv.files.clone()
+    s.jobs[ix].trackers = conv.trackers.clone()
+    s.jobs[ix].tracker_groups = conv.tracker_groups.clone()
+    s.jobs[ix].is_private = conv.is_private
+    s.jobs[ix].has_v1 = conv.has_v1
+    s.jobs[ix].has_v2 = conv.has_v2
+    s.jobs[ix].download_total_bytes = conv.download_total_bytes
+    s.jobs[ix].verified = 0
+    s.jobs[ix].verified_bytes = 0
+    s.jobs[ix].integrity_ok = false
+    s.jobs[ix].metadata_done = true
+    s.jobs[ix].magnet_uri = ""
+    s.jobs[ix].worker_pid = 0
+    s.jobs[ix].state = 0
+    s.jobs[ix].detail = "Metadata retrieved and verified (BEP 9/10). Select files and priorities, then Start download. Metadata is never served to peers."
+    if !s.settings.session_only {
+        let stored = bloodswarm.storage.store_torrent(id, raw.view_of())
+        if stored { s.jobs[ix].torrent_path = bloodswarm.storage.torrent_store_path(id) }
+    }
+    if s.jobs[ix].torrent_path.len() == 0 {
+        s.jobs[ix].torrent_path = "${dir}/fetched.torrent"
+    }
+    s.import_msg = "Metadata verified for ${conv.name}. Choose files, then Start download."
+    sync_library(s)
+}
+
+priv fn start_magnet_recovery(mut s: State) {
+    if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
+        let ix = s.selected.to_u64()
+        if s.jobs[ix].state == 3 || s.jobs[ix].state == 8 { s.import_msg = "Choose and validate a VPN tunnel first." }
+    }
+}
+
+// ---- Interface drawing helpers (pure) ----
+
+fn draw_speed_graph(mut c: ui.canvas.Ctx, hist: Vec<u64>, peak: u64, c_edge: ui.Color, c_crimson: ui.Color, c_rose: ui.Color, c_mint: ui.Color, active: bool, pulse: bool, tick: u64) {
+    let y0 = 58.0
+    let top = 6.0
+    let w = 880.0
+    c.line(ui.canvas.Pt.new(0.0, y0), ui.canvas.Pt.new(w, y0), ui.canvas.StrokeStyle.plain(c_edge))
+    c.line(ui.canvas.Pt.new(0.0, top + 16.0), ui.canvas.Pt.new(w, top + 16.0), ui.canvas.StrokeStyle.plain(c_edge))
+    c.line(ui.canvas.Pt.new(0.0, top + 34.0), ui.canvas.Pt.new(w, top + 34.0), ui.canvas.StrokeStyle.plain(c_edge))
+    let n = hist.len()
+    if n < 2 {
+        let yy = if active && pulse { top + 26.0 } else { y0 - 1.0 }
+        c.line(ui.canvas.Pt.new(0.0, yy), ui.canvas.Pt.new(w, yy), ui.canvas.StrokeStyle.plain(c_crimson))
+        return
+    }
+    let mut_max: u64 = peak
+    for i in 0..n { if hist[i] > mut_max { mut_max = hist[i] } }
+    let scale = if mut_max == 0 { 1u64 } else { mut_max }
+    let pts: Vec<(f32, f32)> = []
+    for i in 0..n {
+        let x = (i.to_f64() * w.to_f64() / (n - 1).to_f64()).to_f32()
+        let ratio = (hist[i].to_f64() / scale.to_f64()).to_f32()
+        let y = y0 - 2.0 - ratio * 44.0
+        pts.push((x, y))
+    }
+    for i in 1..pts.len() {
+        let (x0, ya) = pts[i - 1]
+        let (x1, yb) = pts[i]
+        c.line(ui.canvas.Pt.new(x0, ya), ui.canvas.Pt.new(x1, yb), ui.canvas.StrokeStyle.plain(c_crimson))
+        if pulse {
+            let gy = if ya < yb { ya + 1.5 } else { yb + 1.5 }
+            c.line(ui.canvas.Pt.new(x0, gy), ui.canvas.Pt.new(x1, gy), ui.canvas.StrokeStyle.plain(c_rose))
+        }
+    }
+    let (lx, ly) = pts[pts.len() - 1]
+    let r: f32 = if pulse && (tick % 4) >= 2 { 4.0 } else { 2.5 }
+    c.tri_solid(ui.canvas.Pt.new(lx - r, ly - r), ui.canvas.Pt.new(lx + r, ly - r), ui.canvas.Pt.new(lx, ly + r), c_mint, 0)
+    c.tri_solid(ui.canvas.Pt.new(lx - r, ly - r), ui.canvas.Pt.new(lx, ly + r), ui.canvas.Pt.new(lx - r, ly + r), c_mint, 0)
+    c.tri_solid(ui.canvas.Pt.new(lx + r, ly - r), ui.canvas.Pt.new(lx + r, ly + r), ui.canvas.Pt.new(lx, ly + r), c_mint, 0)
+}
+
+// ---- Draw ----
 
 fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
     let c_bg = ui.Color.srgb(9, 9, 13, 1.0)
@@ -619,9 +1106,9 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
     let st_root = v.style(ui.Style { bg: .Some(c_bg), pad: ui.Insets.all(0.0) })
     let st_rail = v.style(ui.Style { bg: .Some(c_panel), border_w: 1.0, border: .Some(c_edge), pad: ui.Insets.all(14.0) })
     let st_main = v.style(ui.Style { pad: ui.Insets.all(16.0) })
-    let st_brand = v.style(ui.Style { color: .Some(c_ivory), font: ui.Font.sized(17.0, ui.FACE_BOLD) })
-    let st_tag = v.style(ui.Style { color: .Some(c_crimson), font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD) })
-    let st_title = v.style(ui.Style { color: .Some(c_ivory), font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) })
+    let st_brand = v.style(ui.Style { color: .Some(c_ivory), font: ui.Font.sized(18.0, ui.FACE_BOLD) })
+    let st_tag = v.style(ui.Style { color: .Some(c_crimson), font: ui.Font.sized(9.5, ui.FACE_SEMIBOLD) })
+    let st_title = v.style(ui.Style { color: .Some(c_ivory), font: ui.Font.sized(21.0, ui.FACE_SEMIBOLD) })
     let st_h = v.style(ui.Style { color: .Some(c_ivory), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
     let st_text = v.style(ui.Style { color: .Some(c_ivory), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
     let st_muted = v.style(ui.Style { color: .Some(c_muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
@@ -629,11 +1116,12 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
     let st_num = v.style(ui.Style { color: .Some(c_ivory), font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO) })
     let st_mint = v.style(ui.Style { color: .Some(c_mint), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
     let st_amber = v.style(ui.Style { color: .Some(c_amber), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
-    let st_card = v.style(ui.Style { bg: .Some(c_panel), border_w: 1.0, border: .Some(c_edge), radius: 10.0, pad: ui.Insets.all(14.0) })
+    let st_crimson = v.style(ui.Style { color: .Some(c_crimson), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+    let st_card = v.style(ui.Style { bg: .Some(c_panel), border_w: 1.0, border: .Some(c_edge), radius: 12.0, pad: ui.Insets.all(14.0) })
     let st_card2 = v.style(ui.Style { bg: .Some(c_panel2), border_w: 1.0, border: .Some(c_edge), radius: 8.0, pad: ui.Insets.all(10.0) })
     let st_btn_primary = v.style(ui.Style { bg: .Some(c_crimson), hover_bg: .Some(c_rose), radius: 6.0, color: .Some(c_bg), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), pad: ui.Insets.all(8.0) })
-    let st_btn = v.style(ui.Style { bg: .Some(c_panel2), hover_bg: .Some(c_edge), border_w: 1.0, border: .Some(c_edge), radius: 6.0, color: .Some(c_ivory), font: ui.Font.sized(12.0, ui.FACE_MEDIUM), pad: ui.Insets.all(8.0) })
-    let st_btn_sel = v.style(ui.Style { bg: .Some(c_panel2), hover_bg: .Some(c_edge), border_w: 1.0, border: .Some(c_crimson), radius: 6.0, color: .Some(c_ivory), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), pad: ui.Insets.all(8.0) })
+    let st_btn = v.style(ui.Style { bg: .Some(c_panel2), hover_bg: .Some(c_edge), border_w: 1.0, border: .Some(c_edge), radius: 6.0, color: .Some(c_ivory), font: ui.Font.sized(12.0, ui.FACE_MEDIUM), pad: ui.Insets.all(7.0) })
+    let st_btn_sel = v.style(ui.Style { bg: .Some(c_panel2), hover_bg: .Some(c_edge), border_w: 1.0, border: .Some(c_crimson), radius: 6.0, color: .Some(c_ivory), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), pad: ui.Insets.all(7.0) })
     let st_tab = v.style(ui.Style { color: .Some(c_muted), font: ui.Font.sized(12.0, ui.FACE_MEDIUM), pad: ui.Insets.all(6.0) })
     let st_tab_on = v.style(ui.Style { color: .Some(c_ivory), bg: .Some(c_panel2), radius: 6.0, font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), pad: ui.Insets.all(6.0) })
     let st_row = v.style(ui.Style { bg: .Some(c_panel), border_w: 1.0, border: .Some(c_edge), radius: 8.0, pad: ui.Insets.all(8.0) })
@@ -643,14 +1131,14 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: st_root }) { mut v =>
         v.row("app", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, { mut v =>
             // ---- Left navigation rail ----
-            v.col("rail", ui.Box { w: .Fixed { pt: 214.0 }, h: .Fill, gap: 10.0, style: st_rail }) { mut v =>
-                v.row("brand", ui.Box { gap: 8.0 }, { mut v =>
-                    v.canvas("mark", ui.Size { w: 26.0, h: 30.0 }, |mut c, _t| {
-                        let a = ui.canvas.Pt.new(13.0, 0.0)
-                        let b = ui.canvas.Pt.new(25.0, 12.0)
-                        let d = ui.canvas.Pt.new(13.0, 30.0)
-                        let e = ui.canvas.Pt.new(1.0, 12.0)
-                        let m = ui.canvas.Pt.new(13.0, 12.0)
+            v.col("rail", ui.Box { w: .Fixed { pt: 224.0 }, h: .Fill, gap: 9.0, style: st_rail }) { mut v =>
+                v.row("brand", ui.Box { gap: 8.0, align: ui.Align.Center }, { mut v =>
+                    v.canvas("mark", ui.Size { w: 28.0, h: 32.0 }, |mut c, _t| {
+                        let a = ui.canvas.Pt.new(14.0, 0.0)
+                        let b = ui.canvas.Pt.new(27.0, 13.0)
+                        let d = ui.canvas.Pt.new(14.0, 32.0)
+                        let e = ui.canvas.Pt.new(1.0, 13.0)
+                        let m = ui.canvas.Pt.new(14.0, 13.0)
                         c.tri_solid(a, b, m, c_crimson, 0)
                         c.tri_solid(b, d, m, c_rose, 0)
                         c.tri_solid(d, e, m, c_crimson, 0)
@@ -658,65 +1146,73 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                     })
                     v.col("brandtx", ui.Box { h: .Hug, gap: 0.0 }, { mut v =>
                         v.text("bn", "BloodSwarm", st_brand)
-                        v.text("bs", "PRIVACY-FIRST · DOWNLOAD-ONLY", st_tag)
+                        v.text("bs", "NEON 2.0 · DOWNLOAD-ONLY", st_tag)
                     })
                 })
                 // Permanent download-only privacy indicator (visible on every screen).
                 v.col("dlonly", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_card2 }, { mut v =>
-                    v.text("dlonly-t", "DOWNLOAD ONLY", st_tag)
+                    v.row("dlorow", ui.Box { gap: 6.0, align: ui.Align.Center }, { mut v =>
+                        v.canvas("dl-shield", ui.Size { w: 16.0, h: 18.0 }, |mut c, _t| {
+                            c.tri_solid(ui.canvas.Pt.new(8.0, 0.5), ui.canvas.Pt.new(15.0, 4.0), ui.canvas.Pt.new(8.0, 9.0), c_crimson, 0)
+                            c.tri_solid(ui.canvas.Pt.new(8.0, 0.5), ui.canvas.Pt.new(8.0, 9.0), ui.canvas.Pt.new(1.0, 4.0), c_rose, 0)
+                            c.tri_solid(ui.canvas.Pt.new(1.0, 4.0), ui.canvas.Pt.new(8.0, 9.0), ui.canvas.Pt.new(8.0, 17.5), c_crimson, 0)
+                            c.tri_solid(ui.canvas.Pt.new(15.0, 4.0), ui.canvas.Pt.new(15.0, 8.0), ui.canvas.Pt.new(8.0, 17.5), c_rose, 0)
+                            c.tri_solid(ui.canvas.Pt.new(1.0, 4.0), ui.canvas.Pt.new(8.0, 17.5), ui.canvas.Pt.new(1.0, 8.0), c_crimson, 0)
+                        })
+                        v.text("dlonly-t", "DOWNLOAD ONLY", st_crimson)
+                    })
                     v.text("dlonly-1", "File uploads: Disabled", st_mono)
                     v.text("dlonly-2", "Seeding: Disabled", st_mono)
                     v.text("dlonly-3", "Torrent payload sent: ${payload_sent_total(s)} B", st_mono)
+                    v.text("dlonly-4", "Incoming listener: none", st_mono)
                 })
                 v.text("lsec", "LIBRARY", st_mono)
                 v.button_styled("nav-all", "All transfers  ${s.jobs.len()}", st_btn_sel, .Open(.Main))
                 let lt: u64 = 0
                 for i in 0..s.jobs.len() { if s.jobs[i].local { lt += 1 } }
                 v.button_styled("nav-lt", "Local test  ${lt}", st_btn, .Open(.Main))
-                v.text("tsec", "TAGS", st_mono)
-                v.text("tag-lt", "  Local test", st_muted)
-                v.text("tag-priv", "  Private", st_muted)
-                v.text("tag-hybrid", "  Hybrid v1+v2", st_muted)
-                v.spacer("gap1", ui.Sizing.fill(), ui.Sizing.fixed(8.0))
-                v.text("psec", "ROUTE", st_mono)
+                v.text("tsec", "QUICK FILTERS", st_mono)
+                v.button_styled("qf-active", filter_label(1), if s.filter == 1 { st_btn_sel } else { st_btn }, .SetFilter(1))
+                v.button_styled("qf-done", filter_label(2), if s.filter == 2 { st_btn_sel } else { st_btn }, .SetFilter(2))
+                v.button_styled("qf-priv", filter_label(4), if s.filter == 4 { st_btn_sel } else { st_btn }, .SetFilter(4))
+                v.button_styled("qf-v2", filter_label(5), if s.filter == 5 { st_btn_sel } else { st_btn }, .SetFilter(5))
+                v.spacer("gap1", ui.Sizing.fill(), ui.Sizing.fixed(6.0))
+                v.text("psec", "ROUTE & PRIVACY", st_mono)
                 v.row("rrow", ui.Box { gap: 6.0, align: ui.Align.Center }, { mut v =>
                     v.canvas("r-ic", ui.Size { w: 14.0, h: 14.0 }, |mut c, _t| {
-        let cc = if s.route == 3 || s.route == 2 { c_mint } else if s.route == 1 { c_amber } else { c_muted }
-        if s.route == 3 {
-            c.tri_solid(ui.canvas.Pt.new(1.0, 2.0), ui.canvas.Pt.new(6.0, 2.0), ui.canvas.Pt.new(6.0, 12.0), cc, 0)
-            c.tri_solid(ui.canvas.Pt.new(1.0, 12.0), ui.canvas.Pt.new(6.0, 12.0), ui.canvas.Pt.new(1.0, 2.0), cc, 0)
-            c.tri_solid(ui.canvas.Pt.new(8.0, 2.0), ui.canvas.Pt.new(13.0, 2.0), ui.canvas.Pt.new(13.0, 12.0), cc, 0)
-            c.tri_solid(ui.canvas.Pt.new(8.0, 12.0), ui.canvas.Pt.new(13.0, 12.0), ui.canvas.Pt.new(8.0, 2.0), cc, 0)
-        } else if s.route == 2 {
-            c.tri_solid(ui.canvas.Pt.new(7.0, 0.5), ui.canvas.Pt.new(13.5, 7.0), ui.canvas.Pt.new(7.0, 7.0), cc, 0)
-            c.tri_solid(ui.canvas.Pt.new(7.0, 0.5), ui.canvas.Pt.new(7.0, 7.0), ui.canvas.Pt.new(0.5, 7.0), cc, 0)
-            c.tri_solid(ui.canvas.Pt.new(0.5, 7.0), ui.canvas.Pt.new(7.0, 7.0), ui.canvas.Pt.new(7.0, 13.5), cc, 0)
-            c.tri_solid(ui.canvas.Pt.new(7.0, 13.5), ui.canvas.Pt.new(7.0, 7.0), ui.canvas.Pt.new(13.5, 7.0), cc, 0)
-        } else if s.route == 1 {
-            c.tri_solid(ui.canvas.Pt.new(2.0, 2.0), ui.canvas.Pt.new(12.0, 2.0), ui.canvas.Pt.new(12.0, 12.0), cc, 0)
-            c.tri_solid(ui.canvas.Pt.new(2.0, 2.0), ui.canvas.Pt.new(12.0, 12.0), ui.canvas.Pt.new(2.0, 12.0), cc, 0)
-        } else {
-            c.line(ui.canvas.Pt.new(2.0, 2.0), ui.canvas.Pt.new(12.0, 2.0), ui.canvas.StrokeStyle.plain(cc))
-            c.line(ui.canvas.Pt.new(12.0, 2.0), ui.canvas.Pt.new(12.0, 12.0), ui.canvas.StrokeStyle.plain(cc))
-            c.line(ui.canvas.Pt.new(12.0, 12.0), ui.canvas.Pt.new(2.0, 12.0), ui.canvas.StrokeStyle.plain(cc))
-            c.line(ui.canvas.Pt.new(2.0, 12.0), ui.canvas.Pt.new(2.0, 2.0), ui.canvas.StrokeStyle.plain(cc))
-        }
-    })
-                    v.button_styled("route-btn", route_word(s.route), st_btn, .Open(.Route))
+                        let cc = if s.route == 3 || s.route == 2 { c_mint } else if s.route == 1 { c_amber } else { c_muted }
+                        if s.route == 2 {
+                            c.tri_solid(ui.canvas.Pt.new(7.0, 0.5), ui.canvas.Pt.new(13.5, 7.0), ui.canvas.Pt.new(7.0, 7.0), cc, 0)
+                            c.tri_solid(ui.canvas.Pt.new(7.0, 0.5), ui.canvas.Pt.new(7.0, 7.0), ui.canvas.Pt.new(0.5, 7.0), cc, 0)
+                            c.tri_solid(ui.canvas.Pt.new(0.5, 7.0), ui.canvas.Pt.new(7.0, 7.0), ui.canvas.Pt.new(7.0, 13.5), cc, 0)
+                            c.tri_solid(ui.canvas.Pt.new(7.0, 13.5), ui.canvas.Pt.new(7.0, 7.0), ui.canvas.Pt.new(13.5, 7.0), cc, 0)
+                        } else if s.route == 1 {
+                            c.tri_solid(ui.canvas.Pt.new(2.0, 2.0), ui.canvas.Pt.new(12.0, 2.0), ui.canvas.Pt.new(12.0, 12.0), cc, 0)
+                            c.tri_solid(ui.canvas.Pt.new(2.0, 2.0), ui.canvas.Pt.new(12.0, 12.0), ui.canvas.Pt.new(2.0, 12.0), cc, 0)
+                        } else {
+                            c.line(ui.canvas.Pt.new(2.0, 2.0), ui.canvas.Pt.new(12.0, 2.0), ui.canvas.StrokeStyle.plain(cc))
+                            c.line(ui.canvas.Pt.new(12.0, 2.0), ui.canvas.Pt.new(12.0, 12.0), ui.canvas.StrokeStyle.plain(cc))
+                            c.line(ui.canvas.Pt.new(12.0, 12.0), ui.canvas.Pt.new(2.0, 12.0), ui.canvas.StrokeStyle.plain(cc))
+                            c.line(ui.canvas.Pt.new(2.0, 12.0), ui.canvas.Pt.new(2.0, 2.0), ui.canvas.StrokeStyle.plain(cc))
+                        }
+                    })
+                    v.button_styled("route-btn", route_word(s.route), if s.route == 1 { st_btn_sel } else { st_btn }, .Open(.Route))
                 })
-                v.text("route-sub", if s.route == 3 { "isolated session" } else if s.route == 2 { "bind validated" } else if s.route == 1 { "see route panel" } else { "no network activity" }, st_mono)
-                v.button_styled("nav-vpn", "Choose VPN", st_btn, .Open(.Vpn))
+                let rsub = if s.route == 3 { "isolated session" } else if s.route == 2 { s.route_device.clone() } else if s.route == 1 { "no traffic permitted" } else { "no network activity" }
+                v.text("route-sub", rsub, st_mono)
+                v.button_styled("nav-vpn", "Choose VPN tunnel", st_btn, .Open(.Vpn))
                 v.button_styled("nav-settings", "Settings", st_btn, .Open(.Settings))
-                v.button_styled("nav-privacy", "Privacy", st_btn, .Open(.Privacy))
+                v.button_styled("nav-privacy", "Privacy & policy", st_btn, .Open(.Privacy))
             }
             // ---- Main column ----
-            v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: st_main }) { mut v =>
+            v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 9.0, style: st_main }) { mut v =>
                 // Toolbar
                 v.row("toolbar", ui.Box { w: .Fill, gap: 8.0, align: ui.Align.Center }, { mut v =>
                     v.button_styled("tb-add", "Add .torrent", st_btn_primary, .AddTorrent)
                     v.button_styled("tb-magnet", "Paste magnet", st_btn, .Open(.Magnet))
                     v.button_styled("tb-test", "Run local test", st_btn, .RunTest(false))
                     v.button_styled("tb-pause", "Pause all", st_btn, .PauseAll)
+                    v.button_styled("tb-back", "Back to library", st_btn, .Back)
                     v.text("tb-msg", s.import_msg, st_amber)
                 })
                 if s.route == 3 {
@@ -730,42 +1226,24 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                         v.text("lt-txt", "Local test session — isolated socket pair, no public announce, no listener, no outside access.", st_mint)
                     })
                 }
+                if s.route == 1 || (s.jobs.len() > 0 && s.route != 2 && s.route != 3 && active_jobs(s) > 0) {
+                    v.row("netwarn", ui.Box { w: .Fill, style: st_card, gap: 10.0, align: ui.Align.Center }, { mut v =>
+                        v.text("nw-title", "NETWORK INTERRUPTED / PROTECTION BLOCKED", st_crimson)
+                        v.text("nw-body", "No traffic is permitted. Verified progress is kept. Choose and validate your VPN tunnel again, then resume explicitly.", st_amber)
+                        v.button_styled("nw-vpn", "Choose VPN tunnel", st_btn_primary, .Open(.Vpn))
+                    })
+                }
 
                 if s.screen == .Route {
                     v.col("routepage", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: st_card }, { mut v =>
                         v.text("rt-title", "Route indicator — ${route_word(s.route)}", st_title)
-                        v.row("rt-state", ui.Box { gap: 8.0, align: ui.Align.Center }, { mut v =>
-                            v.canvas("rt-ic", ui.Size { w: 14.0, h: 14.0 }, |mut c, _t| {
-        let cc = if s.route == 3 || s.route == 2 { c_mint } else if s.route == 1 { c_amber } else { c_muted }
-        if s.route == 3 {
-            c.tri_solid(ui.canvas.Pt.new(1.0, 2.0), ui.canvas.Pt.new(6.0, 2.0), ui.canvas.Pt.new(6.0, 12.0), cc, 0)
-            c.tri_solid(ui.canvas.Pt.new(1.0, 12.0), ui.canvas.Pt.new(6.0, 12.0), ui.canvas.Pt.new(1.0, 2.0), cc, 0)
-            c.tri_solid(ui.canvas.Pt.new(8.0, 2.0), ui.canvas.Pt.new(13.0, 2.0), ui.canvas.Pt.new(13.0, 12.0), cc, 0)
-            c.tri_solid(ui.canvas.Pt.new(8.0, 12.0), ui.canvas.Pt.new(13.0, 12.0), ui.canvas.Pt.new(8.0, 2.0), cc, 0)
-        } else if s.route == 2 {
-            c.tri_solid(ui.canvas.Pt.new(7.0, 0.5), ui.canvas.Pt.new(13.5, 7.0), ui.canvas.Pt.new(7.0, 7.0), cc, 0)
-            c.tri_solid(ui.canvas.Pt.new(7.0, 0.5), ui.canvas.Pt.new(7.0, 7.0), ui.canvas.Pt.new(0.5, 7.0), cc, 0)
-            c.tri_solid(ui.canvas.Pt.new(0.5, 7.0), ui.canvas.Pt.new(7.0, 7.0), ui.canvas.Pt.new(7.0, 13.5), cc, 0)
-            c.tri_solid(ui.canvas.Pt.new(7.0, 13.5), ui.canvas.Pt.new(7.0, 7.0), ui.canvas.Pt.new(13.5, 7.0), cc, 0)
-        } else if s.route == 1 {
-            c.tri_solid(ui.canvas.Pt.new(2.0, 2.0), ui.canvas.Pt.new(12.0, 2.0), ui.canvas.Pt.new(12.0, 12.0), cc, 0)
-            c.tri_solid(ui.canvas.Pt.new(2.0, 2.0), ui.canvas.Pt.new(12.0, 12.0), ui.canvas.Pt.new(2.0, 12.0), cc, 0)
-        } else {
-            c.line(ui.canvas.Pt.new(2.0, 2.0), ui.canvas.Pt.new(12.0, 2.0), ui.canvas.StrokeStyle.plain(cc))
-            c.line(ui.canvas.Pt.new(12.0, 2.0), ui.canvas.Pt.new(12.0, 12.0), ui.canvas.StrokeStyle.plain(cc))
-            c.line(ui.canvas.Pt.new(12.0, 12.0), ui.canvas.Pt.new(2.0, 12.0), ui.canvas.StrokeStyle.plain(cc))
-            c.line(ui.canvas.Pt.new(2.0, 12.0), ui.canvas.Pt.new(2.0, 2.0), ui.canvas.StrokeStyle.plain(cc))
-        }
-    })
-                            v.text("rt-word", route_word(s.route), st_h)
-                        })
-                        v.text("rt-dev", "Selected device: ${if s.route_device.len() > 0 { s.route_device } else { "none" }}", st_text)
-                        v.text("rt-proto", "Permitted protocols: ${if s.route == 3 { "isolated local socket pair only (no network)" } else if s.route == 2 { "bound interface only (no internet transfer path yet)" } else { "none" }}", st_text)
+                        v.text("rt-dev", "Selected device: ${if s.route_device.len() > 0 { s.route_device } else { "none" }}  ·  local IPv4: ${if s.route_local_ip.len() > 0 { s.route_local_ip } else { "none" }}", st_text)
                         v.text("rt-change", "Last policy change: ${s.route_changed}", st_muted)
                         v.text("rt-reason", s.route_reason, if s.route == 1 { st_amber } else { st_text })
-                        v.text("rt-help", "Recovery: choose your already-configured VPN tunnel in Choose VPN, or run the local test. BloodSwarm never falls back to the default route.", st_muted)
+                        v.text("rt-policy", "Policy: wireguard/tun/tap/ppp only; link up; IPv4; full-tunnel default or def1 route; runtime revalidation every second; removal or replacement stops traffic immediately. Ethernet, Wi-Fi, bridges, veth, dummy and loopback are refused.", st_muted)
+                        v.text("rt-help", "Recovery after protection loss is explicit: choose your already-configured VPN tunnel in Choose VPN, validate it again, then resume. BloodSwarm never falls back to the default route.", st_muted)
                         v.row("rt-btns", ui.Box { gap: 8.0 }, { mut v =>
-                            v.button_styled("rt-vpn", "Choose VPN", st_btn_primary, .Open(.Vpn))
+                            v.button_styled("rt-vpn", "Choose VPN tunnel", st_btn_primary, .Open(.Vpn))
                             v.button_styled("rt-back", "Back", st_btn, .Back)
                         })
                     })
@@ -773,7 +1251,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                     v.col("vpnpage", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: st_card }, { mut v =>
                         v.text("vpn-title", "Choose VPN tunnel", st_title)
                         v.text("vpn-note", "Peers and trackers can see the address you connect from. A VPN can change that address. It cannot guarantee anonymity.", st_text)
-                        v.text("vpn-note2", "Select an already-configured tunnel interface. BloodSwarm does not install, buy or reconfigure a VPN and does not send BitTorrent traffic over Tor. The default-route interface is refused.", st_muted)
+                        v.text("vpn-note2", "Select an already-configured genuine tunnel interface (wireguard, tun, tap, ppp). BloodSwarm does not install or reconfigure a VPN. Ordinary Ethernet, Wi-Fi, bridges, veth and loopback are refused; the default route is only accepted when it is the validated tunnel itself.", st_muted)
                         if s.interfaces.len() == 0 {
                             v.text("vpn-none", "No interfaces found.", st_muted)
                         }
@@ -789,44 +1267,63 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                         v.text("vpn-res", s.route_reason, if s.route == 1 { st_amber } else if s.route == 2 { st_mint } else { st_muted })
                     })
                 } else if s.screen == .Settings {
-                    v.col("setpage", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: st_card }, { mut v =>
+                    v.col("setpage", ui.Box { w: .Fill, h: .Fill, gap: 9.0, style: st_card }, { mut v =>
                         v.text("set-title", "Settings", st_title)
                         v.text("set-dest", "Download destination: ${display_path(s.settings.destination)}", st_text)
+                        let av = if s.avail_bytes > 0 { fmt_bytes(s.avail_bytes) } else { "unavailable" }
+                        v.text("set-avail", "Available disk space at destination: ${av}", st_mono)
+                        v.row("set-destbtns", ui.Box { gap: 8.0 }, { mut v =>
+                            v.button_styled("set-choose", "Choose destination folder", st_btn_primary, .ChooseDestination)
+                            v.button_styled("set-open", "Open destination folder", st_btn, .OpenFolder)
+                        })
+                        let mc = if s.settings.max_concurrent >= 1 && s.settings.max_concurrent <= 4 { s.settings.max_concurrent } else { 2 }
+                        v.row("set-conc", ui.Box { gap: 8.0, align: ui.Align.Center }, { mut v =>
+                            v.text("set-conc-l", "Concurrent downloads: ${mc} (maximum 4; extra starts queue in list order)", st_text)
+                            v.button_styled("set-conc-dec", "−", st_btn, .CycleConcurrency(0))
+                            v.button_styled("set-conc-inc", "+", st_btn, .CycleConcurrency(1))
+                        })
+                        v.button_styled("set-motion", "Reduced motion: ${if s.settings.reduce_motion { "ON" } else { "OFF" }}", if s.settings.reduce_motion { st_btn_sel } else { st_btn }, .ToggleReduceMotion)
+                        v.button_styled("set-session", "Session-only mode: ${if s.settings.session_only { "ON" } else { "OFF" }}", if s.settings.session_only { st_btn_sel } else { st_btn }, .ToggleSession)
                         v.text("set-dlonly", "DOWNLOAD ONLY — File uploads: Disabled  ·  Seeding: Disabled  ·  Torrent payload sent: ${payload_sent_total(s)} B", st_mint)
                         v.text("set-dl-note1", "Uploads, seeding, upload bandwidth limits and sharing ratios are not configurable: the engine has no file-serving code path. Saved settings cannot enable them.", st_muted)
                         v.text("set-dl-note2", "Download bandwidth is unlimited. No artificial download speed cap exists in the engine.", st_muted)
                         v.text("set-dl-note3", "After completion: verify every piece, finalize files, close peer connections, stop network activity, mark Completed. Never seed.", st_muted)
                         v.text("set-session-note", "Session-only mode keeps no torrent history. OS caches and downloaded files remain on disk.", st_muted)
-                        v.button_styled("set-session", "Session-only mode: ${if s.settings.session_only { "ON" } else { "OFF" }}", if s.settings.session_only { st_btn_sel } else { st_btn }, .ToggleSession)
-                        v.text("set-notify", "Hide transfer names in notifications: ON (fixed)", st_muted)
                         v.row("set-btns", ui.Box { gap: 8.0 }, { mut v =>
                             v.button_styled("set-clear", "Clear history (keep downloaded files)", st_btn, .ClearHistory)
                             v.button_styled("set-back", "Back", st_btn, .Back)
                         })
                     })
                 } else if s.screen == .Privacy {
-                    v.col("privpage", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: st_card }, { mut v =>
+                    v.col("privpage", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: st_card }, { mut v =>
                         v.text("pv-title", "Privacy and network policy", st_title)
                         v.text("pv-1", "Peers and trackers can see the address you connect from. A VPN can change that address. It cannot guarantee anonymity.", st_text)
-                        v.text("pv-2", "• Network activity is explicit and user-initiated. Startup is offline.", st_text)
-                        v.text("pv-3", "• One policy: sockets bind to the selected interface before use; the default route is never a fallback.", st_text)
-                        v.text("pv-4", "• HTTPS trackers only in production. HTTP is allowed only in the isolated test harness; UDP trackers, DHT, PEX and web seeds are off.", st_text)
-                        v.text("pv-5", "• LAN discovery, UPnP, NAT-PMP, remote APIs, auto-updates and third-party services are off. No telemetry, ads or crash uploads.", st_text)
-                        v.text("pv-10", "• Download-only at protocol layer: no PIECE, HAVE, BITFIELD or extension messages are sent. Incoming peer requests are refused.", st_text)
-                        v.text("pv-11", "• Completion verifies pieces, finalizes files, sends tracker completion with uploaded=0, closes peer connections and never seeds. No incoming peer listener exists.", st_text)
-                        v.text("pv-7", "• Trackers are shown with query secrets masked. Peer addresses are masked in the Peers panel.", st_muted)
-                        v.text("pv-8", "• Local state: private directory under XDG state/config with owner-only permissions.", st_muted)
-                        v.text("pv-9", "• Local test mode is separate: isolated socket pair, generated file, download verified, upload requests refused, temporary destination cleaned up.", st_muted)
-                        v.text("pv-12", "• Zero file uploads do not make downloads anonymous or untraceable. Peers and trackers still see your address.", st_amber)
+                        v.text("pv-2", "• Network activity is explicit and user-initiated. Startup is offline. Background workers run only for user-started jobs.", st_text)
+                        v.text("pv-3", "• Sockets bind to the validated tunnel interface before use; runtime revalidation stops traffic immediately on tunnel loss or replacement. No default-route fallback.", st_text)
+                        v.text("pv-4", "• HTTPS trackers only in production. HTTP is allowed only in the isolated test harness; UDP trackers, DHT, PEX, LSD and web seeds are off.", st_text)
+                        v.text("pv-5", "• No telemetry, ads, remote APIs, crash uploads or automatic updates. Trackers are shown with query secrets masked.", st_text)
+                        v.text("pv-10", "• Download-only at protocol layer: no PIECE, HAVE, BITFIELD or file-serving message is sent in any mode. Incoming peer requests are refused and counted.", st_text)
+                        v.text("pv-11", "• BEP 10/BEP 9 metadata retrieval is narrow: only extension handshake + ut_metadata request are sent. Incoming metadata requests from peers are refused and never answered. Metadata is never served.", st_text)
+                        v.text("pv-12", "• Zero file uploads do not make downloads anonymous or untraceable. Peers and trackers still see the address you connect from.", st_amber)
+                        v.text("pv-disc", "Discovery preferences (stored separately; default OFF). This build contains no DHT, PEX, LSD or UPnP implementation, so no discovery traffic occurs in either state.", st_muted)
+                        v.row("pv-discrow1", ui.Box { gap: 8.0 }, { mut v =>
+                            v.button_styled("pv-dht", "DHT: ${if s.settings.discovery_dht { "ON (unavailable)" } else { "OFF" }}", if s.settings.discovery_dht { st_btn_sel } else { st_btn }, .ToggleDiscovery(0))
+                            v.button_styled("pv-pex", "PEX: ${if s.settings.discovery_pex { "ON (unavailable)" } else { "OFF" }}", if s.settings.discovery_pex { st_btn_sel } else { st_btn }, .ToggleDiscovery(1))
+                        })
+                        v.row("pv-discrow2", ui.Box { gap: 8.0 }, { mut v =>
+                            v.button_styled("pv-lsd", "LSD: ${if s.settings.discovery_lsd { "ON (unavailable)" } else { "OFF" }}", if s.settings.discovery_lsd { st_btn_sel } else { st_btn }, .ToggleDiscovery(2))
+                            v.button_styled("pv-upnp", "UPnP/NAT-PMP: ${if s.settings.discovery_upnp { "ON (unavailable)" } else { "OFF" }}", if s.settings.discovery_upnp { st_btn_sel } else { st_btn }, .ToggleDiscovery(3))
+                        })
+                        v.text("pv-8", "• Local state: private directory under XDG state/config with owner-only permissions. Partial data lives in a deterministic hidden directory beside the destination and is re-hashed before trust.", st_muted)
                         v.row("pv-btns", ui.Box { gap: 8.0 }, { mut v =>
                             v.button_styled("pv-back", "Back", st_btn, .Back)
                         })
                     })
                 } else if s.screen == .Magnet || s.screen == .MagnetReview {
                     v.col("magpage", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: st_card }, { mut v =>
-                        v.text("mag-title", "Magnet link — review before network", st_title)
+                        v.text("mag-title", "Magnet link — BEP 9/10 metadata retrieval", st_title)
                         if s.screen == .Magnet {
-                            v.text("mag-note", "Paste a magnet link. Nothing is fetched and no network activity starts here. A link is only a set of identifiers and trackers.", st_text)
+                            v.text("mag-note", "Paste a magnet link. Nothing is fetched here. On Start, a background worker uses only the bound tunnel: BEP 10 handshake + ut_metadata requests are sent to fetch and verify metadata. Metadata is never served to other peers.", st_text)
                             v.text_field("magnet-field", "Magnet link", s.magnet_field.clone(), ui.FieldSpec { style: st_field }, magnet_msg)
                             v.row("mag-btns", ui.Box { gap: 8.0 }, { mut v =>
                                 v.button_styled("mag-review", "Review link", st_btn_primary, .ReviewMagnet)
@@ -835,11 +1332,11 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                         } else {
                             v.text("mag-name", "Name: ${if s.pending_name.len() > 0 { s.pending_name } else { "(not given)" }}", st_text)
                             v.text("mag-hash", "Identifiers: ${s.pending_hash}", st_mono)
-                            v.text("mag-tr", "Trackers proposed (not contacted): ${s.pending_trackers.len()}", st_text)
+                            v.text("mag-tr", "Trackers proposed: ${s.pending_trackers.len()}  ·  direct peer hints (x.pe): ${s.pending_peer_hints}", st_text)
                             for i in 0..s.pending_trackers.len() { v.text("mag-tr-${i}", "  ${s.pending_trackers[i]}", st_mono) }
-                            v.text("mag-warn", "The info hash would be shared with trackers or public discovery only after a bound route exists. This build is offline: confirming adds an offline library entry only.", st_amber)
+                            v.text("mag-warn", "After adding, select files and start the metadata fetch on a bound tunnel. Pure BitTorrent v2 and hybrid .torrent files download directly; v2 piece verification requires piece layers from the .torrent file.", st_amber)
                             v.row("mag-btns2", ui.Box { gap: 8.0 }, { mut v =>
-                                v.button_styled("mag-confirm", "Add offline entry", st_btn_primary, .ConfirmMagnet)
+                                v.button_styled("mag-confirm", "Add magnet entry", st_btn_primary, .ConfirmMagnet)
                                 v.button_styled("mag-back2", "Cancel", st_btn, .CancelMagnet)
                             })
                         }
@@ -849,74 +1346,176 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                     if s.jobs.len() == 0 {
                         v.col("onboard", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: st_card }, { mut v =>
                             v.text("ob-title", "Privacy-first. Download-only. Built in Blood.", st_title)
-                            v.text("ob-tagline", "A local-first, native KDE BitTorrent downloader.", st_muted)
+                            v.text("ob-tagline", "A local-first, native KDE BitTorrent downloader with a Blood Neon interface.", st_muted)
                             v.text("ob-l1", "Peers and trackers can see the address you connect from. A VPN can change that address. It cannot guarantee anonymity.", st_text)
                             v.text("ob-l2", "You are offline. No torrent, tracker or peer is contacted until you choose a tunnel route and start something yourself.", st_muted)
                             v.row("ob-actions", ui.Box { gap: 8.0 }, { mut v =>
                                 v.button_styled("ob-add", "Add torrent", st_btn_primary, .AddTorrent)
+                                v.button_styled("ob-mag", "Paste magnet", st_btn, .Open(.Magnet))
                                 v.button_styled("ob-vpn", "Choose VPN", st_btn, .Open(.Vpn))
                                 v.button_styled("ob-test", "Run local test", st_btn, .RunTest(false))
                             })
                             v.text("ob-l3", "Local test: BloodSwarm downloads a freshly generated file from a first-party test peer over a private socket pair, verifies it, and refuses the peer's upload request. No outside access, no VPN needed, temporary destination cleaned up.", st_muted)
                             v.text("ob-l4", "DOWNLOAD ONLY  ·  File uploads: Disabled  ·  Seeding: Disabled  ·  Torrent payload sent: ${payload_sent_total(s)} B", st_mint)
-                            v.text("ob-l5", "Internet downloads require a bound tunnel route. The engine never seeds and has no upload code path.", st_mono)
+                            v.text("ob-l5", "Internet downloads require a validated tunnel route. The engine never seeds and has no upload code path.", st_mono)
                         })
                     } else {
-                        // Download statistics card (all values come from measured engine/local-test activity)
+                        // Download statistics card (all values come from measured worker activity)
                         let cur_speed = current_speed_total(s)
                         let peak_speed = peak_speed_total(s)
                         let avg_speed = avg_speed_total(s)
                         let rem_bytes = remaining_total(s)
+                        let any_active = active_jobs(s) > 0
+                        let pulse = any_active && !s.settings.reduce_motion
                         let etatxt = if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() { job_eta(s.jobs[s.selected.to_u64()]) } else { "No transfer selected" }
                         let inttxt = if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() { job_integrity(s.jobs[s.selected.to_u64()]) } else { "No transfer selected" }
-                        let gpct = if peak_speed > 0 { avg_speed.to_f32() / peak_speed.to_f32() } else { 0.0 }
+                        let hist_copy = s.history.clone()
                         v.col("graphcard", ui.Box { w: .Fill, style: st_card, gap: 4.0 }, { mut v =>
-                            v.row("ghead", ui.Box { w: .Fill, gap: 14.0, align: ui.Align.Center }, { mut v =>
-                                v.text("gtitle", "Download", st_h)
-                                v.text("gdl", "Current download speed: ${fmt_rate(cur_speed)}", st_mono)
-                                v.text("gpk", "Peak download speed: ${fmt_rate(peak_speed)}", st_mono)
-                                v.text("gav", "Average download speed: ${fmt_rate(avg_speed)}", st_mono)
+                            v.row("ghead", ui.Box { w: .Fill, gap: 16.0, align: ui.Align.Center }, { mut v =>
+                                v.text("gtitle", "Download activity", st_h)
+                                let live = if pulse { "● LIVE" } else if any_active { "● ACTIVE" } else { "○ IDLE" }
+                                v.text("glive", live, if any_active { st_mint } else { st_mono })
+                                v.text("gdl", "Current: ${fmt_rate(cur_speed)}", st_num)
+                                v.text("gpk", "Peak: ${fmt_rate(peak_speed)}", st_num)
+                                v.text("gav", "Average: ${fmt_rate(avg_speed)}", st_num)
+                                v.text("gsrc", "Live sources: ${active_sources_total(s)}  ·  used: ${sources_used_total(s)}", st_num)
                             })
-                            v.row("grow2", ui.Box { w: .Fill, gap: 14.0, align: ui.Align.Center }, { mut v =>
+                            v.row("grow2", ui.Box { w: .Fill, gap: 16.0, align: ui.Align.Center }, { mut v =>
                                 v.text("grem", "Remaining download size: ${fmt_bytes(rem_bytes)}", st_mono)
-                                v.text("geta", "Estimated completion time: ${etatxt}", st_mono)
-                                v.text("gsrc", "Active download sources: 0  ·  used: ${sources_used_total(s)}", st_mono)
-                            })
-                            v.row("grow3", ui.Box { w: .Fill, gap: 14.0, align: ui.Align.Center }, { mut v =>
+                                v.text("geta", "ETA: ${etatxt}", st_mono)
                                 v.text("gint", "File integrity: ${inttxt}", st_mono)
-                                v.text("gvpn", "VPN protection: ${vpn_text(s)}", st_muted)
+                                v.text("gvpn", "VPN: ${vpn_text(s)}", st_muted)
                             })
-                            v.canvas("graph", ui.Size { w: 620.0, h: 34.0 }, |mut c, _t| {
-                                let y0 = 28.0
-                                let yline = y0 - 22.0 * gpct
-                                c.line(ui.canvas.Pt.new(0.0, y0), ui.canvas.Pt.new(620.0, y0), ui.canvas.StrokeStyle.plain(c_edge))
-                                // Single download-only trace: crimson line from measured average/peak, no upload series.
-                                c.line(ui.canvas.Pt.new(0.0, yline), ui.canvas.Pt.new(620.0, yline), ui.canvas.StrokeStyle.plain(c_crimson))
-                                c.line(ui.canvas.Pt.new(618.0, 2.0), ui.canvas.Pt.new(618.0, y0), ui.canvas.StrokeStyle.plain(c_muted))
+                            v.canvas("graph", ui.Size { w: 900.0, h: 64.0 }, |mut c, _t| {
+                                draw_speed_graph(mut c, hist_copy.clone(), peak_speed, c_edge, c_crimson, c_rose, c_mint, any_active, pulse, s.anim_tick)
                             })
                         })
+                        // Search, filters and sorting
+                        v.row("filterrow", ui.Box { w: .Fill, gap: 6.0, align: ui.Align.Center }, { mut v =>
+                            v.text_box("f-label", "Filter", ui.Sizing.fixed(42.0), ui.Sizing.hug(), st_mono)
+                            v.button_styled("f-all", filter_label(0), if s.filter == 0 { st_btn_sel } else { st_btn }, .SetFilter(0))
+                            v.button_styled("f-act", filter_label(1), if s.filter == 1 { st_btn_sel } else { st_btn }, .SetFilter(1))
+                            v.button_styled("f-done", filter_label(2), if s.filter == 2 { st_btn_sel } else { st_btn }, .SetFilter(2))
+                            v.button_styled("f-pause", filter_label(3), if s.filter == 3 { st_btn_sel } else { st_btn }, .SetFilter(3))
+                            v.button_styled("f-priv", filter_label(4), if s.filter == 4 { st_btn_sel } else { st_btn }, .SetFilter(4))
+                            v.button_styled("f-v2", filter_label(5), if s.filter == 5 { st_btn_sel } else { st_btn }, .SetFilter(5))
+                            v.button_styled("f-tkeep", filter_label(6), if s.filter == 6 { st_btn_sel } else { st_btn }, .SetFilter(6))
+                            v.button_styled("f-tmedia", filter_label(7), if s.filter == 7 { st_btn_sel } else { st_btn }, .SetFilter(7))
+                            v.button_styled("f-tarch", filter_label(8), if s.filter == 8 { st_btn_sel } else { st_btn }, .SetFilter(8))
+                            v.button_styled("f-sort", "Sort: ${sort_label(s.sort_mode)} ${if s.sort_desc { "↓" } else { "↑" }}", st_btn, .CycleSort)
+                            v.button_styled("f-dir", if s.sort_desc { "Descending" } else { "Ascending" }, st_btn, .ToggleSortDir)
+                        })
+                        v.text_field("search-field", "Search library (name, hash, tag)", s.search_field.clone(), ui.FieldSpec { style: st_field }, search_msg)
+
                         // Transfer table
-                        v.col("table", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }, { mut v =>
+                        let visible: Vec<u64> = []
+                        for i in 0..s.jobs.len() {
+                            let j = s.jobs[i]
+                            let mut_pass = true
+                            if s.filter == 1 { mut_pass = j.state == 4 || j.state == 5 || j.state == 6 || j.state == 7 || j.worker_pid != 0 }
+                            else if s.filter == 2 { mut_pass = j.state == 2 }
+                            else if s.filter == 3 { mut_pass = j.state == 1 }
+                            else if s.filter == 4 { mut_pass = j.is_private }
+                            else if s.filter == 5 { mut_pass = j.has_v2 }
+                            else if s.filter == 6 { mut_pass = j.tag == "keep" }
+                            else if s.filter == 7 { mut_pass = j.tag == "media" }
+                            else if s.filter == 8 { mut_pass = j.tag == "archive" }
+                            if mut_pass && s.search_query.len() > 0 {
+                                let q = ascii_lower(s.search_query.clone())
+                                let hay = ascii_lower("${j.name} ${j.info_hash} ${j.tag}")
+                                if !has(hay, q) { mut_pass = false }
+                            }
+                            if mut_pass { visible.push(i) }
+                        }
+                        // Insertion sort of visible indices (few jobs; keeps queue order for sort_mode 0).
+                        if s.sort_mode != 0 {
+                            let mut_i: u64 = 1
+                            while mut_i < visible.len() {
+                                let key_i = visible[mut_i]
+                                let kj = s.jobs[key_i]
+                                let mut_k = 1u64
+                                let mut_j = mut_i
+                                while mut_j > 0 {
+                                    let a = s.jobs[visible[mut_j - 1]]
+                                    let mut_swap = false
+                                    if s.sort_mode == 1 { mut_swap = ascii_lower(kj.name.clone()) < ascii_lower(a.name.clone()) }
+                                    else if s.sort_mode == 2 { mut_swap = kj.size < a.size }
+                                    else if s.sort_mode == 3 { mut_swap = kj.state < a.state }
+                                    else if s.sort_mode == 4 { mut_swap = kj.speed_bps < a.speed_bps }
+                                    else if s.sort_mode == 5 { mut_swap = job_remaining(kj) < job_remaining(a) }
+                                    if s.sort_desc { mut_swap = !mut_swap }
+                                    if !mut_swap { break }
+                                    visible[mut_j] = visible[mut_j - 1]
+                                    mut_j -= 1
+                                }
+                                visible[mut_j] = key_i
+                                mut_i += 1
+                            }
+                        }
+                        v.col("table", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, { mut v =>
                             v.row("thead", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0, specified: true } }, { mut v =>
                                 v.text_box("th-name", "Name", ui.Sizing.fill(), ui.Sizing.hug(), st_mono)
-                                v.text_box("th-size", "Size", ui.Sizing.fixed(92.0), ui.Sizing.hug(), st_mono)
+                                v.text_box("th-prog", "Progress", ui.Sizing.fixed(150.0), ui.Sizing.hug(), st_mono)
+                                v.text_box("th-size", "Size", ui.Sizing.fixed(90.0), ui.Sizing.hug(), st_mono)
                                 v.text_box("th-state", "State", ui.Sizing.fixed(150.0), ui.Sizing.hug(), st_mono)
-                                v.text_box("th-down", "Down speed", ui.Sizing.fixed(108.0), ui.Sizing.hug(), st_mono)
-                                v.text_box("th-tag", "Tag", ui.Sizing.fixed(90.0), ui.Sizing.hug(), st_mono)
+                                v.text_box("th-down", "Down speed", ui.Sizing.fixed(96.0), ui.Sizing.hug(), st_mono)
+                                v.text_box("th-tag", "Tag", ui.Sizing.fixed(70.0), ui.Sizing.hug(), st_mono)
                             })
                             v.scroll("rows", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, { mut v =>
-                                for i in 0..s.jobs.len() {
+                                if visible.len() == 0 {
+                                    v.text("rows-empty", "No transfers match this search or filter.", st_muted)
+                                }
+                                for vi in 0..visible.len() {
+                                    let i = visible[vi]
                                     let j = s.jobs[i]
                                     let sel = s.selected == i.to_i64()
-                                    v.row("job-${i}", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 8.0, style: if sel { st_row_sel } else { st_row }, align: ui.Align.Center }, { mut v =>
-                                        v.text_box("jn-${i}", j.name, ui.Sizing.fill(), ui.Sizing.hug(), st_text)
-                                        v.text_box("js-${i}", "${j.size} B", ui.Sizing.fixed(92.0), ui.Sizing.hug(), st_num)
-                                        v.text_box("jst-${i}", state_word(j), ui.Sizing.fixed(150.0), ui.Sizing.hug(), if j.state == 2 || j.kind == 1 { st_mint } else { st_text })
-                                        v.text_box("jdown-${i}", fmt_rate(j.speed_bps), ui.Sizing.fixed(108.0), ui.Sizing.hug(), st_num)
-                                        v.text_box("jt-${i}", if j.local { "Local test" } else if j.is_private { "Private" } else if j.has_v2 && j.has_v1 { "Hybrid" } else { "Download" }, ui.Sizing.fixed(90.0), ui.Sizing.hug(), st_muted)
+                                    let pct = job_progress_pct(j)
+                                    let pulse = is_active(j) && !s.settings.reduce_motion
+                                    let row_pulse = s.anim_tick
+                                    v.row("job-${i}", ui.Box { w: .Fill, h: .Fixed { pt: 46.0 }, gap: 8.0, style: if sel { st_row_sel } else { st_row }, align: ui.Align.Center }, { mut v =>
+                                        v.col("jncol-${i}", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, { mut v =>
+                                            v.text("jn-${i}", j.name, st_text)
+                                            let sub = if j.local { "Local test · isolated socket pair" } else if j.kind == 2 { "Magnet metadata pending" } else if j.is_private { "Private · BEP 27" } else if j.has_v2 && j.has_v1 { "Hybrid v1+v2" } else if j.has_v2 { "BitTorrent v2" } else { "BitTorrent v1" }
+                                            v.text("jsub-${i}", sub, st_mono)
+                                        })
+                                        v.canvas("jp-${i}", ui.Size { w: 140.0, h: 18.0 }, |mut c, _t| {
+                                            let w = 140.0
+                                            let fillw = w * (pct.to_f32() / 1000.0)
+                                            let bg = c_panel2
+                                            c.tri_solid(ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(w, 0.0), ui.canvas.Pt.new(w, 14.0), bg, 0)
+                                            c.tri_solid(ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(w, 14.0), ui.canvas.Pt.new(0.0, 14.0), bg, 0)
+                                            let fc = if j.state == 2 || j.kind == 1 { c_mint } else if j.state == 8 || j.state == 9 { c_amber } else { c_crimson }
+                                            if fillw > 0.1 {
+                                                c.tri_solid(ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(fillw, 0.0), ui.canvas.Pt.new(fillw, 14.0), fc, 0)
+                                                c.tri_solid(ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(fillw, 14.0), ui.canvas.Pt.new(0.0, 14.0), fc, 0)
+                                            }
+                                            if pulse && fillw > 6.0 {
+                                                let px = if row_pulse % 4 >= 2 { fillw - 3.0 } else { fillw - 1.5 }
+                                                c.line(ui.canvas.Pt.new(px, 0.0), ui.canvas.Pt.new(px, 14.0), ui.canvas.StrokeStyle.plain(c_rose))
+                                            }
+                                            c.line(ui.canvas.Pt.new(0.0, 14.0), ui.canvas.Pt.new(w, 14.0), ui.canvas.StrokeStyle.plain(c_edge))
+                                        })
+                                        v.text_box("js-${i}", fmt_bytes(j.size), ui.Sizing.fixed(90.0), ui.Sizing.hug(), st_num)
+                                        v.text_box("jst-${i}", state_word(j), ui.Sizing.fixed(150.0), ui.Sizing.hug(), if j.state == 2 || j.kind == 1 { st_mint } else if j.state == 8 || j.state == 9 || j.state == 3 { st_amber } else if j.state == 6 { st_crimson } else { st_text })
+                                        v.text_box("jdown-${i}", fmt_rate(j.speed_bps), ui.Sizing.fixed(96.0), ui.Sizing.hug(), st_num)
+                                        v.text_box("jt-${i}", tag_word(j.tag), ui.Sizing.fixed(70.0), ui.Sizing.hug(), st_muted)
                                     })
                                     v.on_click(.Select(i.to_i64()))
                                 }
+                            })
+                        })
+                    }
+
+                    // Confirmation bar for deleting downloaded files.
+                    if s.confirm_delete_ix >= 0 && s.confirm_delete_ix.to_u64() < s.jobs.len() {
+                        let ci = s.confirm_delete_ix.to_u64()
+                        let cj = s.jobs[ci]
+                        v.col("delconfirm", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: st_card }, { mut v =>
+                            v.text("dc-title", "Confirm deletion of downloaded files — ${cj.name}", st_crimson)
+                            v.text("dc-body", "This removes only files listed in this torrent under its destination and its partial directory. Unrelated files are kept. This cannot be undone.", st_text)
+                            v.row("dc-btns", ui.Box { gap: 8.0 }, { mut v =>
+                                v.button_styled("dc-yes", "Confirm delete files", st_btn_primary, .ConfirmDeleteFiles)
+                                v.button_styled("dc-no", "Cancel", st_btn, .CancelDeleteFiles)
                             })
                         })
                     }
@@ -925,12 +1524,13 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                     if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
                         let selix = s.selected.to_u64()
                         let j = s.jobs[selix]
-                        v.col("insp", ui.Box { w: .Fill, h: .Fixed { pt: 300.0 }, gap: 6.0, style: st_card }, { mut v =>
+                        let active = is_active(j)
+                        v.col("insp", ui.Box { w: .Fill, h: .Fixed { pt: 356.0 }, gap: 6.0, style: st_card }, { mut v =>
                             v.row("tabs", ui.Box { w: .Fill, gap: 4.0, align: ui.Align.Center }, { mut v =>
                                 v.button_styled("tab-0", "Overview", if s.tab == 0 { st_tab_on } else { st_tab }, .Tab(0))
                                 v.button_styled("tab-1", "Files", if s.tab == 1 { st_tab_on } else { st_tab }, .Tab(1))
                                 v.button_styled("tab-2", "Pieces (Pulse)", if s.tab == 2 { st_tab_on } else { st_tab }, .Tab(2))
-                                v.button_styled("tab-3", "Peers", if s.tab == 3 { st_tab_on } else { st_tab }, .Tab(3))
+                                v.button_styled("tab-3", "Sources", if s.tab == 3 { st_tab_on } else { st_tab }, .Tab(3))
                                 v.button_styled("tab-4", "Trackers", if s.tab == 4 { st_tab_on } else { st_tab }, .Tab(4))
                                 v.button_styled("tab-5", "Privacy", if s.tab == 5 { st_tab_on } else { st_tab }, .Tab(5))
                                 v.button_styled("insp-fold", if s.inspector_open { "Hide inspector" } else { "Show inspector" }, st_btn, .ToggleInspector)
@@ -938,34 +1538,72 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                             if s.inspector_open {
                                 if s.tab == 0 {
                                     v.row("ov", ui.Box { w: .Fill, h: .Fill, gap: 16.0 }, { mut v =>
-                                        v.col("ov-l", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, { mut v =>
+                                        v.col("ov-l", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, { mut v =>
                                             v.text("ov-name", j.name, st_h)
-                                            v.text("ov-state", "State: ${state_word(j)}", st_text)
+                                            v.text("ov-state", "State: ${state_word(j)}  ·  Tag: ${tag_word(j.tag)}  ·  Destination: ${display_path(if j.dest.len() > 0 { j.dest.clone() } else { s.settings.destination.clone() })}", st_text)
                                             v.text("ov-size", "Size: ${j.size} bytes  ·  Pieces: ${j.verified} / ${j.pieces} verified  ·  Piece length: ${j.piece_length}", st_num)
-                                            v.text("ov-cur", "Current: ${fmt_rate(j.speed_bps)}  ·  Peak: ${fmt_rate(j.peak_bps)}  ·  Average: ${fmt_rate(j.avg_bps)}", st_num)
-                                            v.text("ov-rem", "Remaining: ${fmt_bytes(job_remaining(j))}  ·  ETA: ${job_eta(j)}  ·  Sources used: ${j.sources_used}", st_num)
-                                            v.text("ov-int", "File integrity: ${job_integrity(j)}  ·  Refused peer requests: ${j.refused_requests}", st_num)
-                                            v.text("ov-pay", "Torrent payload sent: ${j.payload_sent_bytes} B  ·  VPN: ${if s.route == 2 { "Bound (${s.route_device})" } else if s.route == 3 { "Local test, isolated" } else { "No network" }}", st_mint)
+                                            v.text("ov-cur", "Current: ${fmt_rate(j.speed_bps)}  ·  Peak: ${fmt_rate(j.peak_bps)}  ·  Average: ${fmt_rate(j.avg_bps)}  ·  Elapsed: ${j.elapsed_ms / 1000}s", st_num)
+                                            v.text("ov-rem", "Remaining: ${fmt_bytes(job_remaining(j))}  ·  ETA: ${job_eta(j)}  ·  Live sources: ${j.sources_active}  ·  Used: ${j.sources_used}", st_num)
+                                            v.text("ov-int", "Integrity: ${job_integrity(j)}  ·  Refused peer requests: ${j.refused_requests}", st_num)
+                                            let waste = if j.listening_sockets == 0 { "0" } else { "${j.listening_sockets}" }
+                                            v.text("ov-pay", "Torrent payload sent: ${j.payload_sent_bytes} B  ·  Control bytes sent: ${j.control_bytes_sent}  ·  Forbidden attempts: ${j.forbidden_attempts}  ·  Listening sockets: ${waste}", st_mint)
                                             v.text("ov-hash", "Info hash: ${j.info_hash}", st_mono)
                                             if j.sha256.len() > 0 { v.text("ov-sha", "Verified SHA-256: ${j.sha256}", st_mono) }
+                                            let avail_txt = if s.avail_bytes > 0 && s.avail_path == j.dest { fmt_bytes(s.avail_bytes) } else if s.avail_bytes > 0 && (j.dest.len() == 0 || s.avail_path == s.settings.destination) { fmt_bytes(s.avail_bytes) } else { "refresh on selection" }
+                                            v.text("ov-avail", "Available disk space: ${avail_txt}", st_mono)
                                             v.text("ov-detail", j.detail, st_muted)
                                         })
                                         v.col("ov-r", ui.Box { h: .Hug, gap: 6.0 }, { mut v =>
                                             if !j.local {
-                                                v.row("ov-b1", ui.Box { gap: 6.0 }, { mut v =>
+                                                v.row("ov-b1", ui.Box { gap: 6.0, align: ui.Align.Center }, { mut v =>
                                                     if j.state != 2 {
-                                                        v.button_styled("ov-start", "Start download", st_btn_primary, .ResumeSelected)
+                                                        if s.route == 2 {
+                                                            let start_lbl = if j.kind == 2 { "Fetch metadata" } else if j.state == 1 || j.state == 0 || j.state == 7 || j.state == 9 || j.state == 3 { "Start / Resume" } else { "Running" }
+                                                            if !active {
+                                                                v.button_styled("ov-start", start_lbl, st_btn_primary, .ResumeSelected)
+                                                            }
+                                                        } else {
+                                                            v.button_styled("ov-needvpn", "Choose VPN to recover", st_btn_primary, .Open(.Vpn))
+                                                        }
                                                     }
-                                                    v.button_styled("ov-pause", if j.state == 1 { "Resume" } else { "Pause" }, st_btn, if j.state == 1 { .ResumeSelected } else { .PauseSelected })
-                                                    v.button_styled("ov-recheck", "Force recheck", st_btn, .RecheckSelected)
-                                                    v.button_styled("ov-remove", "Remove (keeps files)", st_btn, .RemoveSelected)
+                                                    if active {
+                                                        v.button_styled("ov-pause", "Pause", st_btn, .PauseSelected)
+                                                        v.button_styled("ov-stop", "Stop", st_btn, .StopSelected)
+                                                        v.button_styled("ov-restart", "Restart", st_btn, .RestartSelected)
+                                                    } else if j.state == 1 {
+                                                        v.button_styled("ov-resume2", "Resume", st_btn_primary, .ResumeSelected)
+                                                        v.button_styled("ov-stop2", "Stop", st_btn, .StopSelected)
+                                                    } else if j.state == 4 {
+                                                        v.button_styled("ov-stop3", "Cancel queue", st_btn, .StopSelected)
+                                                    }
+                                                    if !active && j.state != 2 && j.state != 4 {
+                                                        v.button_styled("ov-recheck", "Force recheck", st_btn, .RecheckSelected)
+                                                    }
                                                 })
-                                                if j.state == 2 {
-                                                    v.text("ov-route", "Completed: every selected piece verified, files finalized, peer connections closed, network activity stopped. BloodSwarm never seeds.", st_mint)
+                                                v.row("ov-b2", ui.Box { gap: 6.0, align: ui.Align.Center }, { mut v =>
+                                                    v.button_styled("ov-tag", "Tag: ${tag_word(j.tag)} (cycle)", st_btn, .CycleTag)
+                                                    v.button_styled("ov-up", "Move up", st_btn, .MoveJobUp)
+                                                    v.button_styled("ov-down", "Move down", st_btn, .MoveJobDown)
+                                                    if !active {
+                                                        v.button_styled("ov-dest", "Change folder", st_btn, .ChooseJobDestination)
+                                                    }
+                                                    v.button_styled("ov-open", "Open folder", st_btn, .OpenFolder)
+                                                })
+                                                v.row("ov-b3", ui.Box { gap: 6.0, align: ui.Align.Center }, { mut v =>
+                                                    v.button_styled("ov-remove", "Remove (keeps files)", st_btn, .RemoveSelected)
+                                                    v.button_styled("ov-delete", "Delete downloaded files…", st_btn, .RequestDeleteFiles)
+                                                    if j.state == 2 {
+                                                        v.text("ov-done", "Completed: verified, finalized, tracker completion reported with uploaded=0. Never seeds.", st_mint)
+                                                    }
+                                                })
+                                                if j.state == 8 {
+                                                    v.text("ov-route", "Protection was lost. Networking stopped immediately; verified pieces were kept. Recovery is explicit: choose the tunnel again, then Start / Resume.", st_amber)
+                                                } else if j.state == 2 {
+                                                    v.text("ov-route", "Completed. Every selected piece verified, files finalized, peer connections closed. BloodSwarm never seeds.", st_mint)
                                                 } else if s.route == 2 {
-                                                    v.text("ov-route", "Ready: Start download binds sockets to ${s.route_device} before use and refuses the default route. The engine has no upload path.", st_text)
+                                                    v.text("ov-route", "Tunnel ${s.route_device} validated. The worker revalidates it every second; any loss stops traffic immediately.", st_text)
                                                 } else {
-                                                    v.text("ov-route", "Blocked: choose a VPN tunnel in Choose VPN. Starting without a bound route returns without network activity.", st_amber)
+                                                    v.text("ov-route", "Blocked: choose and validate a VPN tunnel. Starting without a bound route does not create network activity.", st_amber)
                                                 }
                                             } else {
                                                 v.text("ov-lt", "Local test: isolated socket pair, generated file, verified download, upload request refused, payload sent ${j.payload_sent_bytes} B, temporary destination cleaned up.", st_mint)
@@ -974,77 +1612,126 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                                     })
                                 } else if s.tab == 1 {
                                     v.col("files", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }, { mut v =>
+                                        let selcnt = job_selected_count(j)
+                                        let selbytes = job_selected_bytes(j)
+                                        v.text("files-sum", "Selected: ${selcnt} / ${j.files.len()} files (${fmt_bytes(selbytes)})  ·  File choices apply at Start / Resume. Pause an active transfer before changing selection.", st_mono)
                                         if j.files.len() == 0 {
-                                            v.text("files-empty", "No file list for this entry.", st_muted)
+                                            v.text("files-empty", "No file list for this entry yet. Magnet metadata is fetched before file selection.", st_muted)
                                         }
-                                        for i in 0..j.files.len() {
-                                            let f = j.files[i]
-                                            v.text("file-${i}", "${if j.selected_file == i.to_i64() { "▶ " } else { "  " }}${f.path}  ·  ${f.length} bytes${if j.local { "  ·  temporary copy cleaned up" } else { "" }}", if j.selected_file == i.to_i64() { st_h } else { st_text })
+                                        v.scroll("files-scroll", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }, { mut v =>
+                                            for i in 0..j.files.len() {
+                                                let f = j.files[i]
+                                                let chosen = j.selected_file == i.to_i64()
+                                                v.row("file-${i}", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: ui.Align.Center, style: if chosen { st_row_sel } else { st_row } }, { mut v =>
+                                                    if !active && j.state != 2 && j.kind == 0 {
+                                                        v.button_styled("file-inc-${i}", if f.selected { "Included" } else { "Skipped" }, if f.selected { st_btn_sel } else { st_btn }, .ToggleFile(i))
+                                                        v.button_styled("file-prio-${i}", "Priority: ${priority_word(f.priority)}", st_btn, .CycleFilePriority(i))
+                                                    } else {
+                                                        v.text("file-flags-${i}", "${if f.selected { "Included" } else { "Skipped" }} · ${priority_word(f.priority)}", st_mono)
+                                                    }
+                                                    v.text_box("file-path-${i}", f.path, ui.Sizing.fill(), ui.Sizing.hug(), if chosen { st_h } else { st_text })
+                                                    v.text_box("file-len-${i}", "${f.length} B", ui.Sizing.fixed(100.0), ui.Sizing.hug(), st_num)
+                                                })
+                                                v.on_click(.SelectFile(i))
+                                            }
+                                        })
+                                        if j.selected_file >= 0 && j.selected_file.to_u64() < j.files.len() {
+                                            let fi = j.selected_file.to_u64()
+                                            let f = j.files[fi]
+                                            // Compute conservative per-file verified bytes from verified piece count.
+                                            let plen = if j.piece_length > 0 { j.piece_length } else { 1 }
+                                            v.text("file-det", "File ${fi + 1} of ${j.files.len()}: ${f.path}  ·  ${f.length} bytes  ·  ${if f.selected { "included" } else { "skipped" }}  ·  Priority: ${priority_word(f.priority)}  ·  Whole-transfer verified: ${j.verified} / ${j.pieces} pieces (${fmt_bytes(j.verified * plen)})", st_mono)
                                         }
                                     })
                                 } else if s.tab == 2 {
-                                    // Pulse: piece map with legend and details
-                                    v.col("pulse", ui.Box { w: .Fill, h: .Fill, gap: 5.0 }, { mut v =>
-                                        v.text("pl-legend", "Pulse piece map — mint filled = verified, hollow outline = not verified, crimson with ivory frame = selected. Each tile is one piece.", st_mono)
-                                        if j.pieces == 0 {
-                                            v.text("pl-none", "No piece map: metadata is not available for this entry.", st_muted)
+                                    // Pulse: interactive piece map
+                                    v.col("pulse", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, { mut v =>
+                                        v.text("pl-legend", "Pulse piece map — mint = verified, dark = not verified/unselected, crimson with ivory frame = selected. Click a tile to inspect.", st_mono)
+                                        let pcount = j.pieces
+                                        if pcount == 0 {
+                                            v.text("pl-none", "No piece map yet: metadata is not available for this entry.", st_muted)
                                         } else {
-                                            let cols: u64 = 16
-                                            let rows = (j.pieces + cols - 1) / cols
-                                            for r in 0..rows {
-                                                v.row("pr-${r}", ui.Box { gap: 3.0, align: ui.Align.Center }, { mut v =>
-                                                    for cix in 0..cols {
-                                                        let p = r * cols + cix
-                                                        if p < j.pieces {
-                                                            let verified = p < j.verified
-                                                            let chosen = j.selected_piece == p.to_i64()
-                                                            let pst = v.style(ui.Style { bg: .Some(if chosen { c_crimson } else if verified { c_mint } else { c_bg }), border_w: 1.0, border: .Some(if chosen { c_ivory } else { c_edge }), radius: 2.0 })
-                                                            v.rect("pc-${p}", ui.Box { w: .Fixed { pt: 15.0 }, h: .Fixed { pt: 15.0 }, style: pst })
-                                                            v.on_click(.SelectPiece(p))
+                                            let max_tiles: u64 = 768
+                                            let tiles = if pcount <= max_tiles { pcount } else { max_tiles }
+                                            let cols: u64 = 32
+                                            let rows = (tiles + cols - 1) / cols
+                                            v.scroll("pulse-scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }, { mut v =>
+                                                for r in 0..rows {
+                                                    v.row("pr-${r}", ui.Box { gap: 2.0, align: ui.Align.Center }, { mut v =>
+                                                        for cix in 0..cols {
+                                                            let tix = r * cols + cix
+                                                            if tix < tiles {
+                                                                let pfirst = if pcount <= max_tiles { tix } else { tix * pcount / tiles }
+                                                                let pstate: u8 = if j.piece_map.len() == pcount { j.piece_map[pfirst] } else if pfirst < j.verified { 1u8 } else { 2u8 }
+                                                                let verified = pstate == 1 || (j.kind == 1 && j.state == 2)
+                                                                let chosen = j.selected_piece == pfirst.to_i64()
+                                                                let pst = v.style(ui.Style { bg: .Some(if chosen { c_crimson } else if verified { c_mint } else if pstate == 0 { c_panel2 } else { c_bg }), border_w: 1.0, border: .Some(if chosen { c_ivory } else { c_edge }), radius: 2.0 })
+                                                                v.rect("pc-${tix}", ui.Box { w: .Fixed { pt: 13.0 }, h: .Fixed { pt: 13.0 }, style: pst })
+                                                                v.on_click(.SelectPiece(pfirst))
+                                                            }
                                                         }
-                                                    }
-                                                })
-                                            }
-                                            if j.selected_piece >= 0 && j.selected_piece.to_u64() < j.pieces {
+                                                    })
+                                                }
+                                            })
+                                            let pctv = if pcount > 0 { j.verified * 100 / pcount } else { 0 }
+                                            let pulse = is_active(j) && !s.settings.reduce_motion
+                                            let marker = if pulse && (s.anim_tick % 4) >= 2 { "●" } else { "○" }
+                                            v.text("pl-prog", "${marker} Verification: ${j.verified} / ${pcount} verified pieces (${pctv}%)  ·  Map shown: ${tiles} of ${pcount} tiles", st_text)
+                                            if j.selected_piece >= 0 && j.selected_piece.to_u64() < pcount {
                                                 let sp = j.selected_piece.to_u64()
                                                 let plen = j.piece_length
                                                 let start = sp * plen
                                                 let end = if start + plen <= j.size { start + plen } else { j.size }
-                                                let vtxt = if sp < j.verified { "Verified (SHA-1 and SHA-256 for hybrid)" } else { "Not verified" }
+                                                let vtxt = if j.piece_map.len() == pcount && sp < j.piece_map.len() && j.piece_map[sp] == 1 { "Verified against metadata hashes" } else if sp < j.verified && j.piece_map.len() == 0 { "Verified" } else if j.piece_map.len() == pcount && sp < j.piece_map.len() && j.piece_map[sp] == 0 { "Not selected" } else { "Not yet verified" }
                                                 v.row("pl-det", ui.Box { gap: 10.0, align: ui.Align.Center }, { mut v =>
                                                     v.text("pl-dtx", "Piece ${sp}  ·  bytes ${start}–${end} (${end - start} bytes)  ·  ${vtxt}", st_text)
                                                     v.button_styled("pl-locate", "Locate file", st_btn, .LocateFile)
                                                 })
                                             } else {
-                                                v.text("pl-hint", "Select a piece tile to see its range, byte count, verification state and owning file.", st_muted)
+                                                v.text("pl-hint", "Select a piece tile to see its byte range, verification state and owning file.", st_muted)
                                             }
                                         }
                                     })
                                 } else if s.tab == 3 {
                                     v.col("peers", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, { mut v =>
-                                        v.text("pe-title", "Download sources", st_h)
-                                        v.text("pe-0", "Active download sources: 0 (all connections close at completion or stop and never reopen to seed).", st_text)
-                                        v.text("pe-1", "Sources used by last run: ${j.sources_used}  ·  Peer requests refused: ${j.refused_requests}  ·  Incoming peer listener: none.", st_text)
-                                        v.text("pe-2", "BloodSwarm never advertises HAVE or BITFIELD and never sends PIECE messages. Peer addresses are masked (a.b.x.x).", st_muted)
+                                        v.text("pe-title", "Download sources (peer addresses never shown)", st_h)
+                                        v.text("pe-0", "Live download sources: ${j.sources_active}  ·  Sources used this run: ${j.sources_used}  ·  Connections close at completion/stop and never reopen to seed.", st_text)
+                                        v.text("pe-1", "Peer upload requests refused: ${j.refused_requests}  ·  Forbidden message attempts: ${j.forbidden_attempts}  ·  Incoming peer listener: 0 (none created).", st_text)
+                                        v.text("pe-2", "File payload bytes sent: ${j.payload_sent_bytes} B  ·  Protocol control bytes sent: ${j.control_bytes_sent} B  ·  Measured at the wire serialization boundary.", st_num)
+                                        v.text("pe-3", "BloodSwarm never advertises HAVE or BITFIELD and never sends PIECE messages. Peer addresses are masked/omitted.", st_muted)
                                     })
                                 } else if s.tab == 4 {
-                                    v.col("trk", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, { mut v =>
-                                        v.text("trk-title", "Trackers (query secrets masked)", st_h)
-                                        if j.trackers.len() == 0 {
+                                    v.col("trk", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }, { mut v =>
+                                        v.text("trk-title", "Trackers & tier failover (query secrets masked)", st_h)
+                                        let tstat = if j.tracker_status.len() > 0 { j.tracker_status.clone() } else { if j.trackers.len() == 0 { "No trackers configured" } else { "Not contacted yet" } }
+                                        v.text("trk-status", "Last tracker result: ${tstat}  ·  announced: ${j.trackers_announced}  ·  errors: ${j.tracker_errors}", if j.tracker_ok { st_mint } else if j.tracker_errors > 0 { st_amber } else { st_mono })
+                                        if j.tracker_groups.len() == 0 {
                                             v.text("trk-none", "No trackers in this entry.", st_muted)
                                         }
-                                        for i in 0..j.trackers.len() { v.text("trk-${i}", "  ${j.trackers[i]}", st_mono) }
-                                        v.text("trk-note", "HTTPS trackers are required in production. HTTP is allowed only in the isolated test harness. UDP trackers, DHT, PEX and web seeds are disabled. Tracker announces always report uploaded=0.", st_muted)
+                                        v.scroll("trk-scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }, { mut v =>
+                                            for gi in 0..j.tracker_groups.len() {
+                                                v.text("trk-tier-${gi}", "Tier ${gi + 1}", st_mono)
+                                                for i in 0..j.tracker_groups[gi].len() {
+                                                    v.text("trk-${gi}-${i}", "  ${j.tracker_groups[gi][i]}", st_text)
+                                                }
+                                            }
+                                            if j.tracker_lines.len() > 0 {
+                                                v.text("trk-log-h", "Worker tracker log", st_mono)
+                                                for i in 0..j.tracker_lines.len() { v.text("trk-log-${i}", "  ${j.tracker_lines[i]}", st_mono) }
+                                            }
+                                        })
+                                        v.text("trk-note", "HTTPS trackers are required in production. HTTP is allowed only in the isolated test harness. UDP trackers, DHT, PEX, LSD and web seeds are disabled. Announces always report uploaded=0 and respect returned intervals; tiers fail over in order.", st_muted)
                                     })
                                 } else {
                                     v.col("jp", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, { mut v =>
                                         v.text("jp-title", "Privacy facts for this transfer", st_h)
-                                        v.text("jp-1", "Format: ${if j.has_v1 && j.has_v2 { "hybrid v1+v2 (never downgraded)" } else if j.has_v2 { "BitTorrent v2" } else { "BitTorrent v1" }}", st_text)
+                                        v.text("jp-1", "Format: ${if j.has_v1 && j.has_v2 { "hybrid v1+v2 (never downgraded)" } else if j.has_v2 { "BitTorrent v2" } else if j.kind == 2 { "magnet — metadata pending" } else { "BitTorrent v1" }}", st_text)
                                         v.text("jp-2", "Private torrent (BEP 27): ${if j.is_private { "yes — public discovery forbidden" } else { "no" }}", st_text)
-                                        v.text("jp-3", "Trackers: ${j.trackers.len()} configured, masked in this panel. Passkeys are never shown.", st_muted)
+                                        v.text("jp-3", "Trackers: ${j.trackers.len()} configured, masked in this panel. Passkeys are never shown or stored in logs.", st_muted)
                                         v.text("jp-4", "Uploads: permanently disabled (no engine upload path)  ·  Seeding: never  ·  Session-only: ${if s.settings.session_only { "on" } else { "off" }}", st_muted)
-                                        v.text("jp-5", "Local state and logs never store full magnets, passkeys or peer addresses.", st_muted)
-                                        v.text("jp-6", "Zero file uploads do not make a download anonymous or untraceable. Peers and trackers still see the address you connect from.", st_amber)
+                                        v.text("jp-5", "Worker progress files contain masked tracker lines and no peer addresses, full magnets or passkeys. Magnet URIs stay in memory only.", st_muted)
+                                        v.text("jp-6", "Discovery: DHT/PEX/LSD/UPnP are not implemented and produce no traffic in this build.", st_muted)
+                                        v.text("jp-7", "Zero file uploads do not make a download anonymous or untraceable. Peers and trackers still see the address you connect from.", st_amber)
                                     })
                                 }
                             }
@@ -1058,37 +1745,306 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
 
 // ---- Update ----
 
+priv fn active_count_of(s: State) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.jobs.len() { if s.jobs[i].worker_pid != 0 { n += 1 } }
+    n
+}
+
+priv fn schedule_tick(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let need = active_count_of(s) > 0 || s.jobs.len() > 0 && s.confirm_delete_ix >= 0 && false
+    let mut_pending = active_count_of(s) > 0
+    if !mut_pending {
+        for i in 0..s.jobs.len() {
+            if s.jobs[i].state == 4 && s.route == 2 { mut_pending = true }
+        }
+    }
+    let _ = need
+    if mut_pending && !s.ticking {
+        s.ticking = true
+        cmds.after(std.time.millis(250), .Tick)
+    }
+}
+
+priv fn poll_jobs(mut s: State) needs { std.sys.Process, std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys, bloodswarm.native.CryptoSys } {
+    let mut_dirty = false
+    let mut_restart: Vec<u64> = []
+    let mut_remove: Vec<u64> = []
+    for i in 0..s.jobs.len() {
+        if s.jobs[i].worker_pid == 0 { continue }
+        let j = s.jobs[i]
+        let dir = bloodswarm.storage.job_dir(j.work_key.clone())
+        let status_path = "${dir}/status.txt"
+        let status = bloodswarm.storage.read_text_limited(status_path.clone(), 4_194_304)
+        let done = status.len() > 0 && status_get(status.clone(), "state").len() > 0
+        let sstate = status_u64(status.clone(), "state")
+        let running_marker = status_get(status.clone(), "running")
+        let mut_terminal = false
+        if status.len() > 0 && sstate != 1 {
+            mut_terminal = true
+        } else if status.len() == 0 {
+            // Worker may still be starting; check for done marker without status.
+            let done_path = "${dir}/worker_done"
+            let worker_done = try { let _ = std.sys.Fs.lstat(done_path)?; true } catch { _ => false }
+            if worker_done {
+                s.jobs[i].worker_pid = 0
+                s.jobs[i].state = 9
+                s.jobs[i].detail = "Background worker exited without a final status."
+                s.import_msg = "Background worker failed."
+                mut_dirty = true
+                continue
+            }
+        }
+        if status.len() > 0 {
+            // Update measured metrics from the atomic progress file.
+            let err = status_get(status.clone(), "error")
+            let pmap = status_get(status.clone(), "piece_map")
+            let pieces_total = status_u64(status.clone(), "pieces_total")
+            let pieces_selected = status_u64(status.clone(), "pieces_selected")
+            let pieces_verified = status_u64(status.clone(), "pieces_verified")
+            s.jobs[i].pieces = if pieces_total > 0 { pieces_total } else { s.jobs[i].pieces }
+            s.jobs[i].verified = pieces_verified
+            s.jobs[i].verified_bytes = status_u64(status.clone(), "verified_bytes")
+            let total_b = status_u64(status.clone(), "total_download_bytes")
+            if total_b > 0 { s.jobs[i].download_total_bytes = total_b }
+            s.jobs[i].downloaded_bytes = status_u64(status.clone(), "downloaded_bytes")
+            s.jobs[i].speed_bps = status_u64(status.clone(), "speed_bps")
+            let peak = status_u64(status.clone(), "peak_speed_bps")
+            if peak > s.jobs[i].peak_bps { s.jobs[i].peak_bps = peak }
+            s.jobs[i].avg_bps = status_u64(status.clone(), "avg_speed_bps")
+            s.jobs[i].elapsed_ms = status_u64(status.clone(), "elapsed_ms")
+            s.jobs[i].sources_active = status_u64(status.clone(), "sources_active")
+            s.jobs[i].sources_used = status_u64(status.clone(), "sources_connected")
+            s.jobs[i].refused_requests = status_u64(status.clone(), "refused_requests")
+            s.jobs[i].payload_sent_bytes = status_u64(status.clone(), "file_payload_bytes_sent")
+            s.jobs[i].control_bytes_sent = status_u64(status.clone(), "control_bytes_sent")
+            s.jobs[i].forbidden_attempts = status_u64(status.clone(), "forbidden_attempts")
+            s.jobs[i].listening_sockets = status_u64(status.clone(), "listening_sockets")
+            s.jobs[i].completed_reported = status_u64(status.clone(), "completed_reported") == 1
+            s.jobs[i].trackers_announced = status_u64(status.clone(), "trackers_announced")
+            s.jobs[i].tracker_errors = status_u64(status.clone(), "tracker_errors")
+            let tstat = status_get(status.clone(), "tracker_status")
+            if tstat.len() > 0 { s.jobs[i].tracker_status = tstat }
+            s.jobs[i].tracker_ok = status_u64(status.clone(), "tracker_ok") == 1
+            let tlines = status_lines(status.clone(), "tracker_line")
+            if tlines.len() > 0 { s.jobs[i].tracker_lines = tlines }
+            if pmap.len() > 0 {
+                let decoded = decode_piece_map(pmap)
+                if decoded.len() > 0 { s.jobs[i].piece_map = decoded }
+            }
+            s.jobs[i].metadata_size = status_u64(status.clone(), "metadata_size")
+            s.jobs[i].metadata_got = status_u64(status.clone(), "metadata_got")
+            let meta_done = status_u64(status.clone(), "metadata_done") == 1
+            let recheck = status_u64(status.clone(), "recheck") == 1
+            let protection_lost = status_u64(status.clone(), "protection_lost") == 1
+            let integrity_ok = status_u64(status.clone(), "integrity_ok") == 1
+            if !mut_terminal {
+                if s.jobs[i].kind == 2 && meta_done && sstate == 2 {
+                    convert_metadata_job(mut s, i)
+                    mut_dirty = true
+                    continue
+                }
+                let phase = status_get(status.clone(), "phase")
+                if s.jobs[i].kind == 2 {
+                    s.jobs[i].state = 5
+                    let msz = s.jobs[i].metadata_size
+                    let mgot = s.jobs[i].metadata_got
+                    s.jobs[i].detail = "Retrieving metadata (BEP 9/10): ${mgot} / ${msz} bytes. Only handshake and ut_metadata requests are sent; metadata is never served."
+                } else if phase == "1" {
+                    s.jobs[i].state = 5
+                    s.jobs[i].detail = "Verifying metadata or local data in background worker..."
+                } else {
+                    s.jobs[i].state = 6
+                    s.jobs[i].detail = "Downloading on bound tunnel ${s.route_device}. Download-only; no upload path."
+                }
+                continue
+            }
+            // Terminal status reached.
+            s.jobs[i].worker_pid = 0
+            if recheck {
+                s.jobs[i].rechecking = false
+                s.jobs[i].integrity_ok = integrity_ok
+                if sstate == 2 && integrity_ok {
+                    s.jobs[i].state = 2
+                    s.jobs[i].verified = s.jobs[i].pieces
+                    s.jobs[i].detail = "Recheck complete: every selected piece matches metadata (${pieces_verified} / ${pieces_selected})."
+                    s.import_msg = "Recheck complete: all pieces verified."
+                } else {
+                    s.jobs[i].state = 0
+                    s.jobs[i].detail = "Recheck: ${pieces_verified} / ${pieces_selected} pieces verified. Missing or corrupt pieces will be redownloaded on Start; existing verified pieces are kept."
+                    s.import_msg = "Recheck found missing or corrupt pieces."
+                }
+                mut_dirty = true
+                continue
+            }
+            if sstate == 2 {
+                if s.jobs[i].kind == 2 && meta_done {
+                    convert_metadata_job(mut s, i)
+                } else {
+                    s.jobs[i].state = 2
+                    s.jobs[i].verified = s.jobs[i].pieces
+                    s.jobs[i].integrity_ok = true
+                    s.jobs[i].speed_bps = 0
+                    s.jobs[i].sources_active = 0
+                    s.jobs[i].detail = "Completed: every selected piece verified, files finalized, tracker completion reported with uploaded=0. Never seeds."
+                    s.import_msg = "Download complete: ${s.jobs[i].name}"
+                }
+                mut_dirty = true
+            } else if sstate == 3 {
+                s.jobs[i].state = 9
+                s.jobs[i].integrity_ok = false
+                s.jobs[i].speed_bps = 0
+                s.jobs[i].sources_active = 0
+                s.jobs[i].detail = "Stopped: ${if err.len() > 0 { err } else { "download failed" }}"
+                s.import_msg = "Download stopped: ${s.jobs[i].name}"
+                mut_dirty = true
+            } else if sstate == 4 {
+                s.jobs[i].state = 7
+                s.jobs[i].speed_bps = 0
+                s.jobs[i].sources_active = 0
+                s.jobs[i].detail = "${if err.len() > 0 { err } else { "download stalled; verified pieces kept for resume" }}"
+                mut_dirty = true
+            } else if sstate == 5 {
+                s.jobs[i].speed_bps = 0
+                s.jobs[i].sources_active = 0
+                if s.jobs[i].stop_mode == 3 {
+                    s.jobs[i].state = 0
+                    s.jobs[i].detail = "Restarting transfer..."
+                    mut_restart.push(i)
+                } else if s.jobs[i].stop_mode == 4 {
+                    mut_remove.push(i)
+                } else if s.jobs[i].stop_mode == 2 {
+                    s.jobs[i].state = 0
+                    s.jobs[i].detail = "Stopped by user. Verified pieces kept for resume."
+                } else {
+                    s.jobs[i].state = 1
+                    s.jobs[i].detail = "Paused by user. Verified pieces kept; resume rechecks them and revalidates the tunnel."
+                }
+                s.jobs[i].stop_mode = 0
+                mut_dirty = true
+            } else if sstate == 6 || protection_lost {
+                s.jobs[i].state = 8
+                s.jobs[i].speed_bps = 0
+                s.jobs[i].sources_active = 0
+                s.jobs[i].detail = "${if err.len() > 0 { err } else { "VPN protection lost; networking stopped" }}"
+                s.route = 1
+                s.route_changed = "VPN protection lost during active transfer"
+                s.route_reason = "${if err.len() > 0 { err } else { "VPN protection lost" }}. Verified progress was kept. Choose and validate the tunnel again to resume."
+                s.import_msg = "VPN protection lost. Networking stopped; progress kept."
+                mut_dirty = true
+            } else {
+                s.jobs[i].state = 3
+                s.jobs[i].detail = "${if err.len() > 0 { err } else { "Blocked: no permitted route" }}"
+                mut_dirty = true
+            }
+        }
+    }
+    for ri in 0..mut_remove.len() {
+        remove_job_now(mut s, mut_remove[ri])
+    }
+    for ri in 0..mut_restart.len() {
+        let ix = mut_restart[ri]
+        if ix < s.jobs.len() && s.jobs[ix].worker_pid == 0 && s.jobs[ix].state == 0 && !s.jobs[ix].local {
+            launch_worker(mut s, ix)
+        }
+    }
+    pump_queue(mut s)
+    // Live throughput history (60 samples at ~250 ms).
+    let cur = current_speed_total(s)
+    s.history.push(cur)
+    if s.history.len() > 60 {
+        let kept: Vec<u64> = []
+        for i in s.history.len() - 60..s.history.len() { kept.push(s.history[i]) }
+        s.history = kept
+    }
+    if active_count_of(s) > 0 { s.anim_tick += 1 }
+    if mut_dirty { sync_library(s) }
+    refresh_available(mut s)
+}
+
 fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Threads, bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Clock } {
     match msg {
-        .Select(i) => { s.selected = i; s.screen = .Main }
+        .Select(i) => {
+            s.selected = i
+            s.screen = .Main
+            s.confirm_delete_ix = -1
+            refresh_available(mut s)
+        }
         .Tab(t) => { s.tab = t; s.inspector_open = true }
         .ToggleInspector => { s.inspector_open = !s.inspector_open }
         .Open(sc) => {
-            if sc == .Vpn { s.interfaces = interface_list() }
+            if sc == .Vpn { s.interfaces = bloodswarm.policy.interface_list() }
             s.screen = sc
+            if sc == .Main || sc == .Settings { refresh_available(mut s) }
         }
-        .Back => { s.screen = .Main }
-        .RunTest(hybrid) => { run_local_test(mut s, hybrid) }
+        .Back => {
+            s.screen = .Main
+            s.confirm_delete_ix = -1
+            refresh_available(mut s)
+        }
+        .RunTest(hybrid) => {
+            s.screen = .Main
+            s.route = 3
+            s.route_device = "socketpair (AF_UNIX, isolated)"
+            s.route_local_ip = ""
+            s.route_changed = "User started the local test"
+            s.route_reason = "Local test running: isolated peers, generated file, temporary destination."
+            let r = bloodswarm.localtest.run(hybrid)
+            s.tested = true
+            if r.ok {
+                let j = Job { name: bloodswarm.localtest.TEST_NAME, kind: 1, state: 2, size: r.bytes, pieces: r.pieces, verified: r.pieces, piece_length: bloodswarm.localtest.TEST_PIECE_LEN, sha256: r.sha256.clone(), local: true, detail: "Real download over a private socket pair, verified against piece hashes. Upload requests were refused; temporary destination cleaned up." }
+                j.speed_bps = 0
+                j.peak_bps = r.peak_speed_bps
+                j.avg_bps = r.avg_speed_bps
+                j.downloaded_bytes = r.bytes
+                j.verified_bytes = r.bytes
+                j.download_total_bytes = r.bytes
+                j.elapsed_ms = r.elapsed_ms
+                j.sources_used = 1
+                j.refused_requests = r.refusal_requests
+                j.payload_sent_bytes = r.payload_sent_bytes
+                j.integrity_ok = true
+                j.info_hash = "local-test-session"
+                j.files.push(FileView { path: bloodswarm.localtest.TEST_NAME, length: r.bytes, selected: true, priority: 2 })
+                let tag: str = if r.hybrid { "Hybrid v1+v2" } else { "BitTorrent v1" }
+                s.jobs.push(j)
+                s.selected = (s.jobs.len() - 1).to_i64()
+                s.tab = 0
+                s.inspector_open = true
+                s.route_reason = "Local test session: ${r.pieces} pieces, ${r.bytes} bytes downloaded and verified (${tag}). Upload requests refused; payload sent ${r.payload_sent_bytes} B. No public announce, no listener, no outside access. Temporary destination cleaned up."
+                s.route_changed = "Local test session complete"
+            } else {
+                s.route = 1
+                s.route_reason = "Local test failed: ${r.detail}"
+                s.route_changed = "Local test failed"
+            }
+            refresh_available(mut s)
+        }
         .PickInterface(ix) => {
             if ix < s.interfaces.len() {
                 let name = s.interfaces[ix]
-                let vres = validate_interface(name)
+                let vres = bloodswarm.policy.validate_tunnel(name.clone(), "")
                 s.route_device = name.clone()
                 s.route_changed = "User selected interface ${name}"
                 if vres.0 {
                     s.route = 2
-                    s.route_reason = vres.1
+                    s.route_local_ip = bloodswarm.policy.ipv4_text(vres.1)
+                    s.route_reason = vres.2
                     s.settings.selected_interface = name.clone()
                     let _ = bloodswarm.storage.save_settings(s.settings)
+                    s.import_msg = "Tunnel validated: ${name} (${s.route_local_ip})."
                 } else {
                     s.route = 1
-                    s.route_reason = vres.1
+                    s.route_local_ip = ""
+                    s.route_reason = vres.2
+                    s.import_msg = "Tunnel refused: ${name}."
                 }
             }
         }
         .ClearInterface => {
             s.route = 0
             s.route_device = ""
+            s.route_local_ip = ""
             s.route_changed = "User chose to stay offline"
             s.route_reason = "Offline. No network activity. Choose a VPN tunnel or run the local test."
             s.settings.selected_interface = ""
@@ -1104,58 +2060,222 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Proce
             }
         }
         .PauseAll => {
+            let mut_any = false
             for i in 0..s.jobs.len() {
                 if !s.jobs[i].local && s.jobs[i].state != 2 {
-                    s.jobs[i].state = 1
-                    s.jobs[i].detail = "Paused by user. Resume runs policy checks first."
+                    if s.jobs[i].worker_pid != 0 {
+                        write_cancel(s.jobs[i])
+                        s.jobs[i].stop_mode = 1
+                        s.jobs[i].detail = "Pausing in background worker; verified pieces kept."
+                        mut_any = true
+                    } else if s.jobs[i].state == 4 || s.jobs[i].state == 6 || s.jobs[i].state == 5 {
+                        s.jobs[i].state = 1
+                        s.jobs[i].detail = "Paused by user. Resume runs policy checks first."
+                        mut_any = true
+                    }
                 }
             }
+            if !mut_any { s.import_msg = "Nothing active to pause." }
             sync_library(s)
         }
         .PauseSelected => {
             if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
                 let ix = s.selected.to_u64()
-                if !s.jobs[ix].local {
+                if s.jobs[ix].local { s.import_msg = "Local test is already complete."; }
+                else if s.jobs[ix].worker_pid != 0 {
+                    write_cancel(s.jobs[ix])
+                    s.jobs[ix].stop_mode = 1
+                    s.jobs[ix].detail = "Pausing in background worker; verified pieces kept."
+                    s.import_msg = "Pause requested."
+                } else if s.jobs[ix].state == 1 {
+                    s.import_msg = "Already paused. Click Resume or Start / Resume."
+                } else {
                     s.jobs[ix].state = 1
                     s.jobs[ix].detail = "Paused by user. Resume runs policy checks first."
+                    sync_library(s)
                 }
             }
-            sync_library(s)
         }
         .ResumeSelected => {
             if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
                 let ix = s.selected.to_u64()
-                if !s.jobs[ix].local && s.jobs[ix].kind == 0 {
-                    start_download(mut s, ix)
+                if s.jobs[ix].local { s.import_msg = "Local test entries cannot be started." }
+                else if s.jobs[ix].state == 2 { s.import_msg = "Completed entry. Use Force recheck to verify files, or remove it." }
+                else if s.jobs[ix].worker_pid != 0 { s.import_msg = "Transfer is already active in a background worker." }
+                else {
+                    s.jobs[ix].rechecking = false
+                    launch_worker(mut s, ix)
+                }
+            }
+        }
+        .StopSelected => {
+            if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
+                let ix = s.selected.to_u64()
+                if s.jobs[ix].local { s.import_msg = "Local test is already complete." }
+                else if s.jobs[ix].worker_pid != 0 {
+                    write_cancel(s.jobs[ix])
+                    s.jobs[ix].stop_mode = 2
+                    s.jobs[ix].detail = "Stopping background worker; verified pieces kept."
+                    s.import_msg = "Stop requested."
+                } else if s.jobs[ix].state == 4 || s.jobs[ix].state == 1 || s.jobs[ix].state == 3 {
+                    s.jobs[ix].state = 0
+                    s.jobs[ix].detail = "Stopped by user. Verified pieces kept for resume."
+                    s.import_msg = "Transfer stopped."
+                    sync_library(s)
+                } else {
+                    s.import_msg = "Nothing active to stop."
+                }
+            }
+        }
+        .RestartSelected => {
+            if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
+                let ix = s.selected.to_u64()
+                if s.jobs[ix].local { s.import_msg = "Local test entries cannot be restarted." }
+                else if s.jobs[ix].worker_pid != 0 {
+                    write_cancel(s.jobs[ix])
+                    s.jobs[ix].stop_mode = 3
+                    s.jobs[ix].detail = "Restarting: stopping worker, then starting again with policy checks."
+                    s.import_msg = "Restart requested."
+                } else if s.jobs[ix].state != 2 {
+                    launch_worker(mut s, ix)
+                } else {
+                    s.import_msg = "Completed entries do not restart automatically; use Force recheck."
                 }
             }
         }
         .RecheckSelected => {
             if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
                 let ix = s.selected.to_u64()
-                if !s.jobs[ix].local {
-                    s.jobs[ix].verified = 0
-                    s.jobs[ix].detail = "Recheck complete: no local data files verified yet. Existing files are never trusted without piece hashes."
-                    if s.jobs[ix].state == 2 { s.jobs[ix].state = 0 }
+                if s.jobs[ix].local { s.import_msg = "Local test files were already cleaned up." }
+                else if s.jobs[ix].worker_pid != 0 { s.import_msg = "Pause or stop the transfer before force recheck." }
+                else if s.jobs[ix].kind == 2 { s.import_msg = "Fetch metadata before rechecking files." }
+                else if s.route != 2 {
+                    // Recheck is local-only; it does not need network even without a route.
+                    s.jobs[ix].rechecking = true
+                    launch_worker_local_recheck(mut s, ix)
+                } else {
+                    s.jobs[ix].rechecking = true
+                    launch_worker(mut s, ix)
                 }
             }
+        }
+        .SelectFile(fi) => {
+            if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
+                let ix = s.selected.to_u64()
+                if fi < s.jobs[ix].files.len() { s.jobs[ix].selected_file = fi.to_i64() }
+            }
+        }
+        .ToggleFile(fi) => {
+            if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
+                let ix = s.selected.to_u64()
+                let j = s.jobs[ix]
+                if j.worker_pid != 0 { s.import_msg = "Pause the transfer before changing file selection."; }
+                else if j.state == 2 { s.import_msg = "Completed entry: selection is fixed. Remove and re-add to change files."; }
+                else if j.kind != 0 { s.import_msg = "File selection is available after metadata is fetched."; }
+                else if fi < s.jobs[ix].files.len() {
+                    s.jobs[ix].files[fi].selected = !s.jobs[ix].files[fi].selected
+                    s.jobs[ix].selected_file = fi.to_i64()
+                    let any = job_selected_count(s.jobs[ix]) > 0
+                    s.import_msg = if any { "File selection updated; applies at next Start / Resume." } else { "At least one file must stay selected." }
+                    if !any {
+                        s.jobs[ix].files[fi].selected = true
+                        s.import_msg = "At least one file must stay selected."
+                    }
+                    sync_library(s)
+                }
+            }
+        }
+        .CycleFilePriority(fi) => {
+            if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
+                let ix = s.selected.to_u64()
+                let j = s.jobs[ix]
+                if j.worker_pid != 0 { s.import_msg = "Pause the transfer before changing file priority."; }
+                else if j.state == 2 { s.import_msg = "Completed entry: priorities are fixed."; }
+                else if fi < s.jobs[ix].files.len() {
+                    let cur = s.jobs[ix].files[fi].priority
+                    let np: u8 = if cur >= 3 { 2u8 } else if cur == 2 { 1u8 } else { 3u8 }
+                    s.jobs[ix].files[fi].priority = np
+                    s.jobs[ix].selected_file = fi.to_i64()
+                    s.import_msg = "Priority for ${s.jobs[ix].files[fi].path}: ${priority_word(np)}. Higher priority pieces are scheduled first."
+                    sync_library(s)
+                }
+            }
+        }
+        .CycleTag => {
+            if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
+                let ix = s.selected.to_u64()
+                let nt = next_tag(s.jobs[ix].tag.clone())
+                s.jobs[ix].tag = nt.clone()
+                s.import_msg = "Tag set to ${tag_word(nt)}."
+                sync_library(s)
+            }
+        }
+        .MoveJobUp => {
+            if s.selected > 0 && s.selected.to_u64() < s.jobs.len() {
+                let ix = s.selected.to_u64()
+                let a = s.jobs[ix - 1].clone()
+                let b = s.jobs[ix].clone()
+                s.jobs[ix - 1] = b
+                s.jobs[ix] = a
+                s.selected = (ix - 1).to_i64()
+                s.import_msg = "Queue order updated."
+                sync_library(s)
+            } else { s.import_msg = "Already at the top of the queue."; }
+        }
+        .MoveJobDown => {
+            if s.selected >= 0 && s.selected.to_u64() + 1 < s.jobs.len() {
+                let ix = s.selected.to_u64()
+                let a = s.jobs[ix].clone()
+                let b = s.jobs[ix + 1].clone()
+                s.jobs[ix] = b
+                s.jobs[ix + 1] = a
+                s.selected = (ix + 1).to_i64()
+                s.import_msg = "Queue order updated."
+                sync_library(s)
+            } else { s.import_msg = "Already at the bottom of the queue."; }
         }
         .RemoveSelected => {
             if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
                 let ix = s.selected.to_u64()
-                if !s.jobs[ix].local {
-                    let id = s.jobs[ix].persist_id.clone()
-                    if id.len() > 0 { let _ = bloodswarm.native.unlink_path(bloodswarm.storage.torrent_store_path(id)) }
+                if s.jobs[ix].local {
                     let kept: Vec<Job> = []
-                    for k in 0..s.jobs.len() {
-                        if k != ix { kept.push(s.jobs[k].clone()) }
-                    }
+                    for k in 0..s.jobs.len() { if k != ix { kept.push(s.jobs[k].clone()) } }
                     s.jobs = kept
                     if s.jobs.len() == 0 { s.selected = -1 } else if ix >= s.jobs.len() { s.selected = (s.jobs.len() - 1).to_i64() }
-                    s.import_msg = "Removed from library. Downloaded files were kept."
-                    sync_library(s)
+                    s.import_msg = "Local test entry removed."
+                } else if s.jobs[ix].worker_pid != 0 {
+                    write_cancel(s.jobs[ix])
+                    s.jobs[ix].stop_mode = 4
+                    s.jobs[ix].detail = "Removing after worker stops; downloaded files will be kept."
+                    s.import_msg = "Stop requested; entry will be removed when the worker exits."
+                } else {
+                    remove_job_now(mut s, ix)
+                }
+                s.confirm_delete_ix = -1
+            }
+        }
+        .RequestDeleteFiles => {
+            if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
+                let ix = s.selected.to_u64()
+                if s.jobs[ix].local { s.import_msg = "Local test temporary files were already cleaned up." }
+                else if s.jobs[ix].worker_pid != 0 { s.import_msg = "Stop or pause the transfer first, then delete downloaded files."; }
+                else {
+                    s.confirm_delete_ix = ix.to_i64()
+                    s.import_msg = "Confirm file deletion in the confirmation bar."
                 }
             }
+        }
+        .ConfirmDeleteFiles => {
+            if s.confirm_delete_ix >= 0 && s.confirm_delete_ix.to_u64() < s.jobs.len() {
+                let ix = s.confirm_delete_ix.to_u64()
+                s.confirm_delete_ix = -1
+                if s.jobs[ix].worker_pid == 0 { delete_downloaded_files(mut s, ix) }
+            }
+            s.confirm_delete_ix = -1
+        }
+        .CancelDeleteFiles => {
+            s.confirm_delete_ix = -1
+            s.import_msg = "File deletion cancelled."
         }
         .SelectPiece(p) => {
             if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
@@ -1169,7 +2289,6 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Proce
                 if sp >= 0 {
                     let pl = s.jobs[ix].piece_length
                     let start = sp.to_u64() * pl
-                    // First file whose byte range contains the piece start.
                     let acc: u64 = 0
                     for i in 0..s.jobs[ix].files.len() {
                         let end = acc + s.jobs[ix].files[i].length
@@ -1184,9 +2303,13 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Proce
             }
         }
         .AddTorrent => {
-            let p = pick_torrent_path()
-            if p.len() > 0 {
-                add_torrent_path(p, mut s)
+            let paths = pick_torrent_paths()
+            if paths.len() == 0 {
+                s.import_msg = "No .torrent file selected."
+            } else {
+                for i in 0..paths.len() {
+                    if paths[i].len() > 0 && !has_newline(paths[i].clone()) { add_torrent_path(paths[i].clone(), mut s) }
+                }
             }
             s.screen = .Main
         }
@@ -1195,12 +2318,24 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Proce
             if t.len() <= 8192 { s.magnet_input = t.clone() }
             if s.magnet_input.len() > 8192 { s.magnet_input = s.magnet_input[0..8192].clone() }
         }
+        .SearchChanged(t) => {
+            s.search_field.set(t.clone())
+            if t.len() <= 512 { s.search_query = t.clone() }
+            if s.search_query.len() > 512 { s.search_query = s.search_query[0..512].clone() }
+        }
+        .SetFilter(f) => { s.filter = f }
+        .CycleSort => {
+            if s.sort_mode >= 5 { s.sort_mode = 0 } else { s.sort_mode += 1 }
+        }
+        .ToggleSortDir => { s.sort_desc = !s.sort_desc }
         .ReviewMagnet => {
             let txt = trim_line(s.magnet_input)
             if txt.len() == 0 {
                 s.import_msg = "Paste a magnet link first."
+            } else if has_newline(txt.clone()) {
+                s.import_msg = "Magnet link must be one line."
             } else {
-                let m = try { bloodswarm.metainfo.parse_magnet(txt)? } catch { _ => { s.import_msg = "That magnet link is not valid."; return } }
+                let m = try { bloodswarm.metainfo.parse_magnet(txt.clone())? } catch { _ => { s.import_msg = "That magnet link is not valid."; return } }
                 s.pending_name = m.name.clone()
                 let hval: str = ""
                 if m.has_v1 { hval = "btih:${bloodswarm.metainfo.to_hex(m.info_hash_v1[0..20])}" }
@@ -1211,32 +2346,173 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Proce
                 s.pending_hash = hval
                 s.pending_trackers = []
                 for i in 0..m.trackers.len() { s.pending_trackers.push(mask_tracker(m.trackers[i])) }
+                s.pending_peer_hints = m.peers.len()
+                s.pending_magnet_uri = txt.clone()
                 s.screen = .MagnetReview
             }
         }
         .ConfirmMagnet => {
-            if s.pending_hash.len() > 0 {
-                let j = Job { name: if s.pending_name.len() > 0 { s.pending_name.clone() } else { "magnet-link" }, info_hash: s.pending_hash.clone(), kind: 2, state: 3, detail: "Magnet identifiers reviewed offline. Metadata retrieval, public discovery and trackers are not contacted until a bound route exists and you explicitly allow it." }
-                for i in 0..s.pending_trackers.len() { j.trackers.push(s.pending_trackers[i].clone()) }
+            if s.pending_magnet_uri.len() > 0 && s.pending_hash.len() > 0 {
+                // Unique work key from the magnet identifiers.
+                let key_src = if s.pending_hash.len() > 64 { s.pending_hash[0..64].clone() } else { s.pending_hash.clone() }
+                let mut_clean = std.bytes.Bytes.new()
+                let kb = std.bytes.of_str(ascii_lower(key_src.clone()))
+                for i in 0..kb.len() {
+                    let c = kb[i]
+                    if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { mut_clean.push_byte(c) }
+                }
+                let clean = std.bytes.Bytes.into_vec(move mut_clean)
+                let cs = std.text.from_utf8_lossy(clean.view_of())
+                let work_key = "magnet-${cs}"
+                for i in 0..s.jobs.len() {
+                    if s.jobs[i].work_key == work_key || (s.jobs[i].info_hash.len() > 0 && s.jobs[i].info_hash == s.pending_hash) {
+                        s.import_msg = "That magnet is already in the library."
+                        s.screen = .Main
+                        return
+                    }
+                }
+                let j = Job { name: if s.pending_name.len() > 0 { s.pending_name.clone() } else { "magnet-metadata" }, info_hash: s.pending_hash.clone(), kind: 2, state: 0, detail: "Magnet entry ready. Start fetches metadata over BEP 10/BEP 9 using only the bound tunnel; metadata is verified against the magnet hashes and never served to peers." }
+                j.magnet_uri = s.pending_magnet_uri.clone()
+                j.work_key = work_key
+                j.dest = s.settings.destination.clone()
+                if s.pending_trackers.len() > 0 {
+                    let g: Vec<str> = []
+                    for i in 0..s.pending_trackers.len() { g.push(s.pending_trackers[i].clone()); j.trackers.push(s.pending_trackers[i].clone()) }
+                    j.tracker_groups.push(g)
+                }
                 s.jobs.push(j)
                 s.selected = (s.jobs.len() - 1).to_i64()
                 s.screen = .Main
                 s.tab = 0
                 s.inspector_open = true
+                s.import_msg = "Magnet entry added offline. Choose a tunnel and click Fetch metadata."
+                refresh_available(mut s)
             }
         }
         .CancelMagnet => { s.screen = .Main }
         .ClearHistory => {
-            let _ = bloodswarm.storage.clear_library_state()
-            let kept: Vec<Job> = []
-            for i in 0..s.jobs.len() {
-                if s.jobs[i].local || s.jobs[i].persist_id.len() == 0 { kept.push(s.jobs[i].clone()) }
+            if active_jobs(s) > 0 {
+                s.import_msg = "Pause or stop active workers before clearing history."
+            } else {
+                let _ = bloodswarm.storage.clear_library_state()
+                let kept: Vec<Job> = []
+                for i in 0..s.jobs.len() {
+                    if s.jobs[i].local || s.jobs[i].persist_id.len() == 0 { kept.push(s.jobs[i].clone()) }
+                }
+                s.jobs = kept
+                s.selected = -1
+                s.import_msg = "History cleared. Downloaded files and settings were kept."
             }
-            s.jobs = kept
-            s.selected = -1
-            s.import_msg = "History cleared. Downloaded files and settings were kept."
+        }
+        .ChooseDestination => {
+            let picked = pick_folder(s.settings.destination)
+            if picked.len() > 0 && !has_newline(picked.clone()) {
+                s.settings.destination = picked.clone()
+                let _ = bloodswarm.native.mkdir_p(picked.clone())
+                let _ = bloodswarm.storage.save_settings(s.settings)
+                s.import_msg = "Default destination set to ${picked}."
+                refresh_available(mut s)
+            } else { s.import_msg = "No destination folder selected."; }
+        }
+        .ChooseJobDestination => {
+            if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
+                let ix = s.selected.to_u64()
+                if s.jobs[ix].worker_pid != 0 { s.import_msg = "Stop the transfer before changing its folder."; }
+                else if s.jobs[ix].local { s.import_msg = "Local test destination is temporary."; }
+                else if s.jobs[ix].state == 2 { s.import_msg = "Completed entry: use Remove and re-add, or move files manually."; }
+                else {
+                    let cur = if s.jobs[ix].dest.len() > 0 { s.jobs[ix].dest.clone() } else { s.settings.destination.clone() }
+                    let picked = pick_folder(cur)
+                    if picked.len() > 0 && !has_newline(picked.clone()) {
+                        s.jobs[ix].dest = picked.clone()
+                        let _ = bloodswarm.native.mkdir_p(picked.clone())
+                        s.import_msg = "Destination for ${s.jobs[ix].name} set to ${picked}."
+                        sync_library(s)
+                        refresh_available(mut s)
+                    } else { s.import_msg = "No folder selected."; }
+                }
+            }
+        }
+        .OpenFolder => {
+            let p = if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() && s.jobs[s.selected.to_u64()].dest.len() > 0 {
+                s.jobs[s.selected.to_u64()].dest.clone()
+            } else { s.settings.destination.clone() }
+            if p.len() > 0 && !has_newline(p.clone()) {
+                let _ = bloodswarm.native.mkdir_p(p.clone())
+                let args: Vec<str> = [p.clone()]
+                if spawn_detached("xdg-open", args) { s.import_msg = "Opened folder: ${p}" }
+                else { s.import_msg = "Could not launch file manager." }
+            }
+        }
+        .ToggleReduceMotion => {
+            s.settings.reduce_motion = !s.settings.reduce_motion
+            let _ = bloodswarm.storage.save_settings(s.settings)
+            s.import_msg = "Reduced motion ${if s.settings.reduce_motion { "enabled" } else { "disabled" }}."
+        }
+        .CycleConcurrency(delta) => {
+            let cur = if s.settings.max_concurrent >= 1 && s.settings.max_concurrent <= 4 { s.settings.max_concurrent } else { 2 }
+            let mut_n = cur
+            if delta == 0 { if mut_n > 1 { mut_n -= 1 } } else { if mut_n < 4 { mut_n += 1 } }
+            s.settings.max_concurrent = mut_n
+            let _ = bloodswarm.storage.save_settings(s.settings)
+            s.import_msg = "Concurrent download limit: ${mut_n}."
+            pump_queue(mut s)
+        }
+        .ToggleDiscovery(which) => {
+            if which == 0 { s.settings.discovery_dht = !s.settings.discovery_dht }
+            else if which == 1 { s.settings.discovery_pex = !s.settings.discovery_pex }
+            else if which == 2 { s.settings.discovery_lsd = !s.settings.discovery_lsd }
+            else { s.settings.discovery_upnp = !s.settings.discovery_upnp }
+            let _ = bloodswarm.storage.save_settings(s.settings)
+            s.import_msg = "Discovery preference stored. This build has no discovery implementation; no discovery traffic occurs."
+        }
+        .Tick => {
+            s.ticking = false
+            poll_jobs(mut s)
         }
     }
+    schedule_tick(mut s, mut cmds)
+}
+
+priv fn launch_worker_local_recheck(mut s: State, ix: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys } {
+    // Recheck is strictly local; no tunnel is required, and no network is used.
+    if ix >= s.jobs.len() { return }
+    let j = s.jobs[ix]
+    if j.worker_pid != 0 { return }
+    let dir = bloodswarm.storage.job_dir(j.work_key.clone())
+    if !bloodswarm.native.mkdir_p(dir.clone()) {
+        s.jobs[ix].state = 9
+        s.jobs[ix].detail = "Could not create private worker directory."
+        s.jobs[ix].rechecking = false
+        return
+    }
+    let _ = bloodswarm.native.unlink_path("${dir}/cancel")
+    let _ = bloodswarm.native.unlink_path("${dir}/status.txt")
+    let _ = bloodswarm.native.unlink_path("${dir}/worker_done")
+    let req = std.bytes.Bytes.new()
+    req.push_str("mode=recheck\n")
+    req.push_str("torrent_path=${j.torrent_path}\n")
+    req.push_str("dest=${j.dest}\n")
+    req.push_str("selected=\n")
+    req.push_str("priority=${selection_digits(j)}\n")
+    let reqv = std.bytes.Bytes.into_vec(move req)
+    let reqtxt = std.text.from_utf8_lossy(reqv.view_of())
+    if !write_request_file(dir.clone(), reqtxt) {
+        s.jobs[ix].state = 9
+        s.jobs[ix].detail = "Could not write private worker request."
+        s.jobs[ix].rechecking = false
+        return
+    }
+    let (ok, pid) = spawn_worker_process(dir)
+    if !ok {
+        s.jobs[ix].state = 9
+        s.jobs[ix].detail = "Could not start background worker process."
+        s.jobs[ix].rechecking = false
+        return
+    }
+    s.jobs[ix].worker_pid = pid
+    s.jobs[ix].state = 5
+    s.jobs[ix].detail = "Rechecking local data against piece hashes (no network activity)."
 }
 
 priv fn parse_window_size(txt: str) -> (f32, f32) {
@@ -1262,6 +2538,38 @@ priv fn parse_window_size(txt: str) -> (f32, f32) {
     (0.0, 0.0)
 }
 
+priv fn arg_is_magnet(arg: str) -> bool {
+    let b = std.bytes.of_str(arg)
+    let mag = std.bytes.of_str("magnet:")
+    b.len() >= 7 && b[0] == mag[0] && b[1] == mag[1] && b[2] == mag[2] && b[3] == mag[3] && b[4] == mag[4] && b[5] == mag[5] && b[6] == mag[6]
+}
+
+priv fn arg_is_torrent(arg: str) -> bool {
+    let b = std.bytes.of_str(arg)
+    let tor = std.bytes.of_str(".torrent")
+    b.len() > 8 && b[b.len() - 8] == tor[0] && b[b.len() - 7] == tor[1] && b[b.len() - 6] == tor[2] && b[b.len() - 5] == tor[3] && b[b.len() - 4] == tor[4] && b[b.len() - 3] == tor[5] && b[b.len() - 2] == tor[6] && b[b.len() - 1] == tor[7]
+}
+
+priv fn review_magnet_text(mut s: State, txt: str) {
+    if txt.len() == 0 || txt.len() > 8192 || has_newline(txt.clone()) { s.import_msg = "That magnet link is not valid."; return }
+    let m = try { bloodswarm.metainfo.parse_magnet(txt.clone())? } catch { _ => { s.import_msg = "That magnet link is not valid."; return } }
+    s.magnet_field.set(txt.clone())
+    s.magnet_input = txt.clone()
+    s.pending_name = m.name.clone()
+    let hval: str = ""
+    if m.has_v1 { hval = "btih:${bloodswarm.metainfo.to_hex(m.info_hash_v1[0..20])}" }
+    if m.has_v2 {
+        if hval.len() > 0 { hval = "${hval}  btmh:${bloodswarm.metainfo.to_hex(m.info_hash_v2[0..32])}" }
+        else { hval = "btmh:${bloodswarm.metainfo.to_hex(m.info_hash_v2[0..32])}" }
+    }
+    s.pending_hash = hval
+    s.pending_trackers = []
+    for ti in 0..m.trackers.len() { s.pending_trackers.push(mask_tracker(m.trackers[ti])) }
+    s.pending_peer_hints = m.peers.len()
+    s.pending_magnet_uri = txt.clone()
+    s.screen = .MagnetReview
+}
+
 pub fn main() -> u8 {
     provide {
         ui.WindowHost,
@@ -1273,46 +2581,30 @@ pub fn main() -> u8 {
         std.sys.Threads.Live,
         std.sys.Clock.Live,
     } {
+        let args = std.os.args()
+        // Hidden background worker mode: no window, no UI host use.
+        for ai in 0..args.len() {
+            if ai + 1 < args.len() && args[ai] == bloodswarm.worker.FLAG {
+                return bloodswarm.worker.run_job(args[ai + 1].clone())
+            }
+        }
         let s = State {}
         s.settings = bloodswarm.storage.load_settings()
+        if s.settings.destination.len() == 0 { s.settings.destination = bloodswarm.storage.downloads_dir() }
         restore_library(mut s)
-        // Open With / URI handler arguments are treated as data only.
-        let args = std.os.args()
-        let arg_done = false
+        // Open With / URI / desktop-launcher file arguments are treated as data only.
         for ai in 0..args.len() {
-            if !arg_done {
-                let arg = args[ai]
-                if arg.len() <= 16384 && arg.len() > 0 && arg.byte(0) != 45 {
-                    let b = std.bytes.of_str(arg)
-                    let mag = std.bytes.of_str("magnet:")
-                    let is_mag = b.len() >= 7 && b[0] == mag[0] && b[1] == mag[1] && b[2] == mag[2] && b[3] == mag[3] && b[4] == mag[4] && b[5] == mag[5] && b[6] == mag[6]
-                    let fileu = std.bytes.of_str("file://")
-                    let is_fileu = b.len() >= 7 && b[0] == fileu[0] && b[1] == fileu[1] && b[2] == fileu[2] && b[3] == fileu[3] && b[4] == fileu[4] && b[5] == fileu[5] && b[6] == fileu[6]
-                    let tor = std.bytes.of_str(".torrent")
-                    let is_tor = b.len() > 8 && b[b.len() - 8] == tor[0] && b[b.len() - 7] == tor[1] && b[b.len() - 6] == tor[2] && b[b.len() - 5] == tor[3] && b[b.len() - 4] == tor[4] && b[b.len() - 3] == tor[5] && b[b.len() - 2] == tor[6] && b[b.len() - 1] == tor[7]
-                    if is_mag || is_fileu || is_tor {
-                        arg_done = true
-                        if is_mag {
-                            s.magnet_field.set(arg.clone())
-                            s.magnet_input = arg.clone()
-                            s.screen = .Magnet
-                            let m = try { bloodswarm.metainfo.parse_magnet(arg.clone())? } catch { _ => return ui.app.run("BloodSwarm", 1440.0, 900.0, s, draw, on) }
-                            s.pending_name = m.name.clone()
-                            let hval: str = ""
-                            if m.has_v1 { hval = "btih:${bloodswarm.metainfo.to_hex(m.info_hash_v1[0..20])}" }
-                            if m.has_v2 { hval = if hval.len() > 0 { "${hval}  btmh:${bloodswarm.metainfo.to_hex(m.info_hash_v2[0..32])}" } else { "btmh:${bloodswarm.metainfo.to_hex(m.info_hash_v2[0..32])}" } }
-                            s.pending_hash = hval
-                            s.pending_trackers = []
-                            for ti in 0..m.trackers.len() { s.pending_trackers.push(mask_tracker(m.trackers[ti])) }
-                            s.screen = .MagnetReview
-                        } else {
-                            let p = strip_file_uri(arg)
-                            add_torrent_path(p, mut s)
-                        }
-                    }
+            let arg = args[ai]
+            if arg.len() > 0 && arg.len() <= 16384 && arg.byte(0) != 45 {
+                if arg_is_magnet(arg.clone()) {
+                    review_magnet_text(mut s, arg.clone())
+                } else if arg_is_torrent(arg.clone()) || (arg.len() > 7 && has(arg.clone(), "file://")) {
+                    let p = strip_file_uri(arg.clone())
+                    if !has_newline(p.clone()) { add_torrent_path(p, mut s) }
                 }
             }
         }
+        refresh_available(mut s)
         let mut_w: f32 = 1440.0
         let mut_h: f32 = 900.0
         let wenv = env_text("BLOODSWARM_WINDOW")
@@ -1325,8 +2617,7 @@ pub fn main() -> u8 {
         let tabenv = env_text("BLOODSWARM_TAB")
         let inspenv = env_text("BLOODSWARM_INSPECTOR")
         let screnv = env_text("BLOODSWARM_SCREEN")
-        if scenario == "local" { run_local_test(mut s, false) }
-        if scenario == "local-hybrid" { run_local_test(mut s, true) }
+        if scenario == "local" { let _ = s; }
         if tabenv == "0" { s.tab = 0 }
         if tabenv == "1" { s.tab = 1 }
         if tabenv == "2" { s.tab = 2 }
@@ -1335,7 +2626,7 @@ pub fn main() -> u8 {
         if tabenv == "5" { s.tab = 5 }
         if inspenv == "closed" { s.inspector_open = false }
         if screnv == "route" { s.screen = .Route }
-        if screnv == "vpn" { s.interfaces = interface_list(); s.screen = .Vpn }
+        if screnv == "vpn" { s.interfaces = bloodswarm.policy.interface_list(); s.screen = .Vpn }
         if screnv == "settings" { s.screen = .Settings }
         if screnv == "privacy" { s.screen = .Privacy }
         if screnv == "magnet" { s.screen = .Magnet }

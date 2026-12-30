@@ -1,0 +1,432 @@
+/// Network-route and tunnel policy shared by the UI and the engine.
+///
+/// A selected interface must be a genuine tunnel type (WireGuard, TUN, TAP or
+/// PPP), up and running, carry IPv4, and carry a full-tunnel route policy
+/// (a default route, or the 0.0.0.0/1 + 128.0.0.0/1 pair used by redirect-gateway
+/// def1). Ordinary Ethernet, Wi-Fi, bridges, veth, dummy and other virtual
+/// interfaces are refused. Sockets are additionally bound with SO_BINDTODEVICE
+/// and the tunnel address, so no fallback to an unprotected interface exists.
+namespace bloodswarm.policy
+
+pub fn contains(hay: str, needle: str) -> bool {
+    let h = std.bytes.of_str(hay)
+    let nd = std.bytes.of_str(needle)
+    if nd.len() == 0 || h.len() < nd.len() { return false }
+    let i: u64 = 0
+    while i + nd.len() <= h.len() {
+        let mut_ok = true
+        for j in 0..nd.len() {
+            if h[i + j] != nd[j] { mut_ok = false }
+        }
+        if mut_ok { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn run_out(program: str, args: Vec<str>) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.Command { program: program.clone(), args: args.clone(), cwd: "", env: .None, stdout: .Capture, stderr: .Capture, timeout_ns: 5_000_000_000u64, raw_win_args: .None }
+    let res = try { std.sys.Process.run(cmd)? } catch { _ => return (false, "") }
+    (true, res.stdout.clone())
+}
+
+pub fn read_text_limited(path: str, max: u64) -> str needs { std.sys.Fs } {
+    let r = try { std.sys.Fs.read_regular_bounded(path, max)? } catch { _ => return "" }
+    std.text.from_utf8_lossy(r.view_of())
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+
+/// Whitespace-separated field `want` of line `start..end`, or "" if missing.
+priv fn field_of(b: [u8], start: u64, end: u64, want: u64) -> str {
+    let p = start
+    let idx: u64 = 0
+    while p < end {
+        while p < end && is_space(b[p]) { p += 1 }
+        if p >= end { break }
+        let fs = p
+        while p < end && !is_space(b[p]) { p += 1 }
+        if idx == want { return std.text.from_utf8_lossy(b[fs..p]) }
+        idx += 1
+    }
+    ""
+}
+
+/// True when `hay` contains `tok` as a comma-separated token.
+priv fn has_token(hay: str, tok: str) -> bool {
+    let b = std.bytes.of_str(hay)
+    let t = std.bytes.of_str(tok)
+    if t.len() == 0 { return false }
+    let start: u64 = 0
+    for i in 0..b.len() + 1u64 {
+        if i == b.len() || b[i] == ',' {
+            if i - start == t.len() {
+                let mut_ok = true
+                for k in 0..t.len() {
+                    if b[start + k] != t[k] { mut_ok = false }
+                }
+                if mut_ok { return true }
+            }
+            start = i + 1
+        }
+    }
+    false
+}
+
+/// Names listed in `<...>` after the interface name in `ip link` output.
+priv fn angle_flags(out: str) -> str {
+    let b = std.bytes.of_str(out)
+    let open: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let close: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    for i in 0..b.len() {
+        if b[i] == '<' && open == 0xFFFF_FFFF_FFFF_FFFF { open = i }
+        if b[i] == '>' && open != 0xFFFF_FFFF_FFFF_FFFF && close == 0xFFFF_FFFF_FFFF_FFFF { close = i }
+    }
+    if open == 0xFFFF_FFFF_FFFF_FFFF || close == 0xFFFF_FFFF_FFFF_FFFF || close <= open { return "" }
+    std.text.from_utf8_lossy(b[open + 1..close])
+}
+
+/// Interface that carries an IPv4 default route, per /proc/net/route.
+pub fn default_route_iface() -> str needs { std.sys.Fs } {
+    let txt = read_text_limited("/proc/net/route", 65_536)
+    let b = std.bytes.of_str(txt)
+    let start: u64 = 0
+    for i in 0..b.len() + 1u64 {
+        if i == b.len() || b[i] == '\n' {
+            if i > start {
+                let iface = field_of(b, start, i, 0)
+                let dest = field_of(b, start, i, 1)
+                let flags = field_of(b, start, i, 3)
+                let mask = field_of(b, start, i, 7)
+                let (fok, flag_v) = hex_u64(flags)
+                if fok && iface.len() > 0 && iface != "Iface" && dest == "00000000" && mask == "00000000" && (flag_v & 1u64) == 1u64 {
+                    return iface
+                }
+            }
+            start = i + 1
+        }
+    }
+    ""
+}
+
+priv fn hex_u64(s: str) -> (bool, u64) {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0 || b.len() > 16 { return (false, 0u64) }
+    let v: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        let d: i32 = if c >= '0' && c <= '9' { (c - '0').to_i32() }
+            else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_i32() }
+            else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_i32() }
+            else { -1 }
+        if d < 0 { return (false, 0u64) }
+        v = (v << 4) | d.to_u64()
+    }
+    (true, v)
+}
+
+/// True when a device carries a full IPv4 default-route policy:
+/// mask 0 default route, or both 0.0.0.0/1 and 128.0.0.0/1 routes (def1).
+pub fn tunnel_has_full_route(device: str) -> bool needs { std.sys.Fs } {
+    let txt = read_text_limited("/proc/net/route", 65_536)
+    let b = std.bytes.of_str(txt)
+    let mut_default = false
+    let mut_half0 = false
+    let mut_half1 = false
+    let start: u64 = 0
+    for i in 0..b.len() + 1u64 {
+        if i == b.len() || b[i] == '\n' {
+            if i > start {
+                let iface = field_of(b, start, i, 0)
+                if iface == device {
+                    let dest = field_of(b, start, i, 1)
+                    let flags = field_of(b, start, i, 3)
+                    let mask = field_of(b, start, i, 7)
+                    let (fok, flag_v) = hex_u64(flags)
+                    if fok && (flag_v & 1u64) == 1u64 {
+                        if mask == "00000000" && dest == "00000000" { mut_default = true }
+                        if mask == "00000080" && dest == "00000000" { mut_half0 = true }
+                        if mask == "00000080" && dest == "00000080" { mut_half1 = true }
+                    }
+                }
+            }
+            start = i + 1
+        }
+    }
+    mut_default || (mut_half0 && mut_half1)
+}
+
+/// Classify `ip -d link show` output. Genuine VPN tunnel types are wireguard,
+/// tun, tap and ppp. Ethernet, Wi-Fi, bridges, veth, dummy and other virtual
+/// devices are classified separately so they can be refused.
+pub fn classify_link_output(out: str) -> str {
+    if out.len() == 0 { return "missing" }
+    if contains(out, "wireguard") { return "wireguard" }
+    if contains(out, "tun type tap") { return "tap" }
+    if contains(out, "tun type tun") { return "tun" }
+    if contains(out, " type tun") { return "tun" }
+    if contains(out, "type ppp") || contains(out, "link/ppp") { return "ppp" }
+    if contains(out, "bridge forward_delay") || contains(out, "bridge_id") || contains(out, "type bridge") { return "bridge" }
+    if contains(out, "veth addrgenmode") || contains(out, "type veth") { return "veth" }
+    if contains(out, "dummy addrgenmode") || contains(out, "type dummy") { return "dummy" }
+    if contains(out, "type wireguard") { return "wireguard" }
+    if contains(out, "type ipip") || contains(out, "link/ipip") { return "ipip" }
+    if contains(out, "type gre") || contains(out, "link/gre") { return "gre" }
+    if contains(out, "type sit") || contains(out, "link/sit") { return "sit" }
+    if contains(out, "type vxlan") { return "vxlan" }
+    if contains(out, "type vti") { return "vti" }
+    if contains(out, "link/ieee802.11") || contains(out, "wireless") { return "wifi" }
+    if contains(out, "link/loopback") { return "loopback" }
+    if contains(out, "link/ether") { return "ethernet" }
+    "other"
+}
+
+/// Human-readable interface type from `ip -d link show dev <name>`.
+pub fn interface_kind(name: str) -> str needs { std.sys.Process } {
+    if name.len() == 0 || name.len() > 32 { return "invalid" }
+    let args: Vec<str> = []
+    args.push("-d")
+    args.push("link")
+    args.push("show")
+    args.push("dev")
+    args.push(name.clone())
+    let (ok, out) = run_out("ip", args)
+    if !ok || out.len() == 0 { return "missing" }
+    classify_link_output(out)
+}
+
+pub fn is_supported_tunnel(kind: str) -> bool {
+    kind == "wireguard" || kind == "tun" || kind == "tap" || kind == "ppp"
+}
+
+pub fn interface_exists(name: str) -> bool needs { std.sys.Process } {
+    if name.len() == 0 || name.len() > 32 { return false }
+    let args: Vec<str> = []
+    args.push("-o")
+    args.push("link")
+    args.push("show")
+    args.push("dev")
+    args.push(name.clone())
+    let (ok, out) = run_out("ip", args)
+    ok && out.len() > 0
+}
+
+/// True when the interface is administratively UP and has a live lower link.
+pub fn interface_is_up(name: str) -> (bool, str) needs { std.sys.Process } {
+    let args: Vec<str> = []
+    args.push("-o")
+    args.push("link")
+    args.push("show")
+    args.push("dev")
+    args.push(name.clone())
+    let (ok, out) = run_out("ip", args)
+    if !ok || out.len() == 0 { return (false, "selected interface does not exist") }
+    let fl = angle_flags(out)
+    if !has_token(fl, "UP") { return (false, "selected interface is not up") }
+    if !has_token(fl, "LOWER_UP") && !has_token(fl, "RUNNING") { return (false, "selected interface has no live link") }
+    if !contains(out, "state UP") && !contains(out, "state UNKNOWN") && !contains(out, "state DORMANT") {
+        return (false, "selected interface is not in an operational state")
+    }
+    (true, "")
+}
+
+priv fn parse_inet_from_ip_output(out: str) -> (bool, [u8; 4]) {
+    let ip: [u8; 4] = [0, 0, 0, 0]
+    let b = std.bytes.of_str(out)
+    let tag = std.bytes.of_str(" inet ")
+    let at: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    for i in 0..b.len() + 1u64 {
+        if i + 6 <= b.len() && b[i] == tag[0] && b[i + 1] == tag[1] && b[i + 2] == tag[2] && b[i + 3] == tag[3] && b[i + 4] == tag[4] && b[i + 5] == tag[5] {
+            at = i + 6
+            break
+        }
+    }
+    if at == 0xFFFF_FFFF_FFFF_FFFF { return (false, ip) }
+    let oct: u64 = 0
+    let cur: u32 = 0
+    let digits: u32 = 0
+    let i = at
+    while i < b.len() {
+        let c = b[i]
+        if c >= '0' && c <= '9' {
+            cur = cur * 10 + (c - '0').to_u32()
+            digits += 1
+            if digits > 3 || cur > 255 { return (false, ip) }
+            i += 1
+        } else if c == '.' || c == '/' || c == ' ' {
+            if oct >= 4 || digits == 0 { return (false, ip) }
+            ip[oct] = cur.to_u8()
+            oct += 1
+            if c != '.' { break }
+            cur = 0
+            digits = 0
+            i += 1
+            if oct == 4 { break }
+        } else { break }
+    }
+    if oct != 4 { return (false, ip) }
+    (true, ip)
+}
+
+pub fn interface_ipv4(device: str) -> (bool, [u8; 4]) needs { std.sys.Process } {
+    let ip: [u8; 4] = [0, 0, 0, 0]
+    if device.len() == 0 || device.len() > 32 { return (false, ip) }
+    let args: Vec<str> = []
+    args.push("-4")
+    args.push("-o")
+    args.push("addr")
+    args.push("show")
+    args.push("dev")
+    args.push(device.clone())
+    let (ok, out) = run_out("ip", args)
+    if !ok { return (false, ip) }
+    parse_inet_from_ip_output(out)
+}
+
+pub fn ipv4_text(ip: [u8; 4]) -> str {
+    "${ip[0]}.${ip[1]}.${ip[2]}.${ip[3]}"
+}
+
+pub fn parse_ipv4_text(s: str) -> (bool, [u8; 4]) {
+    let ip: [u8; 4] = [0, 0, 0, 0]
+    let b = std.bytes.of_str(s)
+    if b.len() == 0 || b.len() > 15 { return (false, ip) }
+    let oct: u64 = 0
+    let cur: u32 = 0
+    let digits: u32 = 0
+    for i in 0..b.len() + 1u64 {
+        if i == b.len() || b[i] == '.' {
+            if digits == 0 || oct >= 4 { return (false, ip) }
+            ip[oct] = cur.to_u8()
+            oct += 1
+            cur = 0
+            digits = 0
+            if i == b.len() { break }
+        } else {
+            let c = b[i]
+            if c < '0' || c > '9' { return (false, ip) }
+            cur = cur * 10 + (c - '0').to_u32()
+            digits += 1
+            if digits > 3 || cur > 255 { return (false, ip) }
+        }
+    }
+    (oct == 4, ip)
+}
+
+/// Full production validation of a candidate tunnel interface.
+/// Returns (ok, ipv4, error). Error is "" on success.
+pub fn validate_tunnel(name: str, local_ip_hint: str) -> (bool, [u8; 4], str) needs { std.sys.Process, std.sys.Fs, bloodswarm.native.NetSys } {
+    let ip: [u8; 4] = [0, 0, 0, 0]
+    if name.len() == 0 { return (false, ip, "no bound interface selected; download blocked") }
+    if name.len() > 32 { return (false, ip, "interface name is too long") }
+    if name == "lo" { return (false, ip, "loopback is not a VPN tunnel") }
+    if !interface_exists(name) { return (false, ip, "selected interface does not exist") }
+    let kind = interface_kind(name)
+    if kind == "loopback" { return (false, ip, "loopback is not a VPN tunnel") }
+    if !is_supported_tunnel(kind) {
+        let dr = default_route_iface()
+        if dr.len() > 0 && dr == name {
+            return (false, ip, "selected interface ${name} carries the default route and is not a VPN tunnel; kill-switch refuses it")
+        }
+        return (false, ip, "selected interface ${name} (${kind}) is not a supported VPN tunnel; only wireguard, tun, tap and ppp are accepted")
+    }
+    let (up_ok, up_err) = interface_is_up(name)
+    if !up_ok { return (false, ip, up_err) }
+    let (v4_ok, vip) = interface_ipv4(name)
+    if !v4_ok { return (false, ip, "selected interface has no IPv4 address; IPv6 is blocked") }
+    ip = vip
+    if local_ip_hint.len() > 0 {
+        let (hok, hip) = parse_ipv4_text(local_ip_hint)
+        if !hok || hip[0] != ip[0] || hip[1] != ip[1] || hip[2] != ip[2] || hip[3] != ip[3] {
+            return (false, ip, "local address does not match the selected interface")
+        }
+    }
+    if !tunnel_has_full_route(name) {
+        return (false, ip, "selected tunnel ${name} does not carry a full default route; split-tunnel fallback is refused")
+    }
+    let fd = try { bloodswarm.native.tcp_socket()? } catch { _ => return (false, ip, "could not create a policy test socket") }
+    let bound_dev = bloodswarm.native.try_bind_device(fd, name)
+    if !bound_dev {
+        bloodswarm.native.close_fd(fd)
+        return (false, ip, "kernel refused SO_BINDTODEVICE on ${name}; the tunnel cannot be enforced")
+    }
+    let bound = try { bloodswarm.native.bind_addr(fd, bloodswarm.native.sockaddr_v4(ip, 0))?; true } catch { _ => false }
+    if !bound {
+        bloodswarm.native.close_fd(fd)
+        return (false, ip, "the kernel refused to bind a socket to ${name} (${ip[0]}.${ip[1]}.${ip[2]}.${ip[3]})")
+    }
+    let la = try { bloodswarm.native.local_addr(fd)? } catch { _ => { bloodswarm.native.close_fd(fd); return (false, ip, "could not read back the bound address") } }
+    bloodswarm.native.close_fd(fd)
+    let ok_ip = la.0 == 2u16 && la.2[0] == ip[0] && la.2[1] == ip[1] && la.2[2] == ip[2] && la.2[3] == ip[3]
+    if !ok_ip { return (false, ip, "bound address check failed for ${name}") }
+    (true, ip, "")
+}
+
+/// Revalidate an active transfer's tunnel identity and route policy.
+/// `expected_index` is the ifindex captured at start; a replacement interface
+/// gets a new index and fails this check.
+pub fn revalidate_tunnel(name: str, expected_ip: [u8; 4], expected_index: u32) -> (bool, str) needs { std.sys.Process, std.sys.Fs, bloodswarm.native.NetSys } {
+    if !interface_exists(name) { return (false, "tunnel interface ${name} was removed") }
+    let idx = bloodswarm.native.interface_index(name)
+    if idx == 0 { return (false, "tunnel interface ${name} was removed") }
+    if expected_index != 0 && idx != expected_index {
+        return (false, "tunnel interface ${name} identity changed (replaced)")
+    }
+    let (ok, ip, err) = validate_tunnel(name, ipv4_text(expected_ip))
+    if !ok { return (false, err) }
+    if ip[0] != expected_ip[0] || ip[1] != expected_ip[1] || ip[2] != expected_ip[2] || ip[3] != expected_ip[3] {
+        return (false, "tunnel interface address changed")
+    }
+    (true, "")
+}
+
+/// Candidate interfaces for the Choose VPN screen: all up interfaces except lo,
+/// supported tunnel types first, then other interfaces (which validation refuses).
+pub fn interface_list() -> Vec<str> needs { std.sys.Process } {
+    let args: Vec<str> = []
+    args.push("-o")
+    args.push("link")
+    args.push("show")
+    args.push("up")
+    let (ok, out) = run_out("ip", args)
+    let names: Vec<str> = []
+    if !ok { return names }
+    let tunnels: Vec<str> = []
+    let others: Vec<str> = []
+    let b = std.bytes.of_str(out)
+    let start: u64 = 0
+    for i in 0..b.len() + 1u64 {
+        if i == b.len() || b[i] == '\n' {
+            if i > start {
+                let line = b[start..i]
+                let c1: u64 = 0xFFFF_FFFF_FFFF_FFFF
+                for k in 0..line.len() {
+                    if line[k] == ':' && c1 == 0xFFFF_FFFF_FFFF_FFFF { c1 = k }
+                }
+                if c1 != 0xFFFF_FFFF_FFFF_FFFF && c1 + 2 < line.len() {
+                    let s = c1 + 2
+                    let end_pos: u64 = line.len()
+                    for k in s..line.len() {
+                        if line[k] == ':' || line[k] == '@' || line[k] == ' ' { end_pos = k; break }
+                    }
+                    if end_pos > s && end_pos - s <= 15 {
+                        let nm = std.text.from_utf8_lossy(line[s..end_pos])
+                        if nm != "lo" {
+                            let dup_found = false
+                            for d in 0..names.len() { if names[d] == nm { dup_found = true } }
+                            if !dup_found {
+                                names.push(nm.clone())
+                                if is_supported_tunnel(interface_kind(nm)) { tunnels.push(nm.clone()) } else { others.push(nm.clone()) }
+                            }
+                        }
+                    }
+                }
+            }
+            start = i + 1
+        }
+    }
+    let out_names: Vec<str> = []
+    for i in 0..tunnels.len() { out_names.push(tunnels[i].clone()) }
+    for i in 0..others.len() { out_names.push(others[i].clone()) }
+    out_names
+}

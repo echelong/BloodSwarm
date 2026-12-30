@@ -14,6 +14,7 @@ pub struct AnnounceResult {
     pub ok: bool = false,
     pub peers: Vec<PeerAddr> = [],
     pub interval: u64 = 1800,
+    pub min_interval: u64 = 0,
     pub error: str = "",
 }
 
@@ -157,9 +158,9 @@ priv fn parse_url(url: str) -> (bool, Url) {
     (true, u)
 }
 
-priv fn read_resolv_nameserver() -> [u8; 4] needs { std.sys.Fs } {
+priv fn read_resolv_nameserver(path: str) -> [u8; 4] needs { std.sys.Fs } {
     let out: [u8; 4] = [0, 0, 0, 0]
-    let txt = try { std.sys.Fs.read_regular_bounded("/etc/resolv.conf", 65_536)? } catch { _ => return out }
+    let txt = try { std.sys.Fs.read_regular_bounded(path.clone(), 65_536)? } catch { _ => return out }
     let s = std.text.from_utf8_lossy(txt.view_of())
     let b = std.bytes.of_str(s)
     let key = std.bytes.of_str("nameserver")
@@ -186,42 +187,13 @@ priv fn read_resolv_nameserver() -> [u8; 4] needs { std.sys.Fs } {
     out
 }
 
-/// Resolve `host` in test mode through the local test environment (`getent`).
-priv fn resolve_test_host(host: str) -> Vec<[u8; 4]> needs { std.sys.Process } {
+/// Bound DNS: send one A query (never AAAA) on a UDP socket bound to the selected
+/// device and local address. No unbound system lookup is made. In isolated test
+/// mode the resolver file path can be overridden with BLOODSWARM_TEST_RESOLV_CONF,
+/// but the query still travels over the bound tunnel socket.
+priv fn resolve_bound(host: str, device: str, local_ip: [u8; 4], resolv_path: str) -> Vec<[u8; 4]> needs { bloodswarm.native.NetSys, std.sys.Fs } {
     let out: Vec<[u8; 4]> = []
-    let args: Vec<str> = []
-    args.push("ahostsv4")
-    args.push(host.clone())
-    let cmd = std.sys.Command { program: "getent", args, cwd: "", env: .None, stdout: .Capture, stderr: .Capture, timeout_ns: 5_000_000_000u64, raw_win_args: .None }
-    let res = try { std.sys.Process.run(cmd)? } catch { _ => return out }
-    let txt = res.stdout.clone()
-    let b = std.bytes.of_str(txt)
-    let start: u64 = 0
-    for i in 0..b.len() + 1u64 {
-        if i == b.len() || b[i] == '\n' {
-            let line = b[start..i]
-            let p: u64 = 0
-            while p < line.len() && line[p] != ' ' && line[p] != '\t' && line[p] != '\r' { p += 1 }
-            let ipstr = std.text.from_utf8_lossy(line[0..p])
-            let (ok, ip) = parse_ipv4(ipstr)
-            if ok {
-                let mut_dup = false
-                for k in 0..out.len() {
-                    if out[k][0] == ip[0] && out[k][1] == ip[1] && out[k][2] == ip[2] && out[k][3] == ip[3] { mut_dup = true }
-                }
-                if !mut_dup { out.push(ip) }
-            }
-            start = i + 1
-        }
-    }
-    out
-}
-
-/// Production DNS: send one A query on a UDP socket bound to the selected device and
-/// local address. No unbound system lookup is made.
-priv fn resolve_bound(host: str, device: str, local_ip: [u8; 4]) -> Vec<[u8; 4]> needs { bloodswarm.native.NetSys, std.sys.Fs } {
-    let out: Vec<[u8; 4]> = []
-    let ns = read_resolv_nameserver()
+    let ns = read_resolv_nameserver(resolv_path)
     if ns[0] == 0 && ns[1] == 0 && ns[2] == 0 && ns[3] == 0 { return out }
     if host.len() == 0 || host.len() > 253 { return out }
     let idb = [0u8; 2]
@@ -356,7 +328,7 @@ priv fn extract_body(resp: Vec<u8>) -> (bool, i32, Vec<u8>) {
 priv fn fetch_http(fd: i32, host: str, path: str) -> (bool, Vec<u8>) needs { bloodswarm.native.NetSys } {
     let empty: Vec<u8> = []
     let req = std.bytes.Bytes.new()
-    req.push_str("GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: BloodSwarm/0.2.0-alpha.1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+    req.push_str("GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: BloodSwarm/0.3.0-alpha.1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
     let rv = std.bytes.Bytes.into_vec(move req)
     let sent = try { bloodswarm.native.send_all(fd, rv.view_of())?; true } catch { _ => false }
     if !sent { return (false, empty) }
@@ -380,7 +352,7 @@ priv fn fetch_https(fd: i32, host: str, port: u16, path: str) -> (bool, Vec<u8>)
     let conn = try { bloodswarm.native.tls_connect(fd, host, port)? } catch { _ => return (false, empty) }
     defer { bloodswarm.native.tls_close(conn) }
     let req = std.bytes.Bytes.new()
-    req.push_str("GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: BloodSwarm/0.2.0-alpha.1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+    req.push_str("GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: BloodSwarm/0.3.0-alpha.1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
     let rv = std.bytes.Bytes.into_vec(move req)
     let sent = try { bloodswarm.native.tls_write(conn, rv.view_of())?; true } catch { _ => false }
     if !sent { return (false, empty) }
@@ -402,7 +374,7 @@ pub fn announce(
     url: str, info_hash: [u8; 20], peer_id: [u8; 20],
     downloaded: u64, left: u64, event: str,
     allow_http: bool, test_mode: bool, device: str, local_ip: [u8; 4],
-) -> AnnounceResult needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Process, std.sys.Fs } {
+) -> AnnounceResult needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let res = AnnounceResult {}
     let (up, u) = parse_url(url)
     if !up {
@@ -416,11 +388,13 @@ pub fn announce(
     let ips: Vec<[u8; 4]> = []
     if u.is_ip {
         ips.push(u.ip)
-    } else if test_mode {
-        let got = resolve_test_host(u.host)
-        for i in 0..got.len() { ips.push(got[i]) }
     } else {
-        let got = resolve_bound(u.host, device, local_ip)
+        let resolv_path = if test_mode {
+            try { std.os.env("BLOODSWARM_TEST_RESOLV_CONF")? } catch { _ => "/etc/resolv.conf" }
+        } else {
+            "/etc/resolv.conf"
+        }
+        let got = resolve_bound(u.host, device, local_ip, resolv_path)
         for i in 0..got.len() { ips.push(got[i]) }
     }
     if ips.len() == 0 {
@@ -488,7 +462,9 @@ pub fn announce(
         .None => {}
     }
     let iv = try { bloodswarm.bencode.Doc.get_int(doc, doc.root, "interval")? } catch { _ => 0i64 }
-    if iv > 0 && iv < 86400 { res.interval = iv.to_u64() }
+    if iv > 0 && iv <= 604800 { res.interval = iv.to_u64() }
+    let miv = try { bloodswarm.bencode.Doc.get_int(doc, doc.root, "min interval")? } catch { _ => 0i64 }
+    if miv > 0 && miv <= 604800 { res.min_interval = miv.to_u64() }
     let mut_p: Option<u64> = .None
     match bloodswarm.bencode.Doc.get(doc, doc.root, "peers") {
         .Some(p) => { mut_p = .Some(p) }

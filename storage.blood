@@ -7,6 +7,12 @@ pub struct Settings {
     pub selected_interface: str = ""
     pub session_only: bool = false
     pub hide_notifications: bool = true
+    pub max_concurrent: u64 = 2
+    pub reduce_motion: bool = false
+    pub discovery_dht: bool = false
+    pub discovery_pex: bool = false
+    pub discovery_lsd: bool = false
+    pub discovery_upnp: bool = false
 }
 
 priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
@@ -51,6 +57,14 @@ pub fn torrent_store_path(hex_id: str) -> str needs { std.sys.Env } {
     "${torrent_store_dir()}/${hex_id}.torrent"
 }
 
+pub fn jobs_dir() -> str needs { std.sys.Env } {
+    "${state_dir()}/jobs"
+}
+
+pub fn job_dir(key: str) -> str needs { std.sys.Env } {
+    "${jobs_dir()}/${key}"
+}
+
 /// Read a bounded regular file as text; returns "" on any failure (missing file is normal).
 pub fn read_text_limited(path: str, max: u64) -> str needs { std.sys.Fs } {
     let r = try { std.sys.Fs.read_regular_bounded(path, max)? } catch { _ => return "" }
@@ -87,6 +101,17 @@ pub fn load_settings() -> Settings needs { std.sys.Env, std.sys.Fs } {
                     else if key == "selected_interface" { s.selected_interface = val.clone() }
                     else if key == "session_only" { s.session_only = val == "1" }
                     else if key == "hide_notifications" { s.hide_notifications = val == "1" }
+                    else if key == "max_concurrent" {
+                        if val == "1" { s.max_concurrent = 1 }
+                        else if val == "2" { s.max_concurrent = 2 }
+                        else if val == "3" { s.max_concurrent = 3 }
+                        else if val == "4" { s.max_concurrent = 4 }
+                    }
+                    else if key == "reduce_motion" { s.reduce_motion = val == "1" }
+                    else if key == "discovery_dht" { s.discovery_dht = val == "1" }
+                    else if key == "discovery_pex" { s.discovery_pex = val == "1" }
+                    else if key == "discovery_lsd" { s.discovery_lsd = val == "1" }
+                    else if key == "discovery_upnp" { s.discovery_upnp = val == "1" }
                 }
             }
             start = i + 1
@@ -105,6 +130,12 @@ pub fn save_settings(s: Settings) -> bool needs { std.sys.Env, std.sys.Fs, blood
     out.push_str("selected_interface=${s.selected_interface}\n")
     out.push_str("session_only=${b01(s.session_only)}\n")
     out.push_str("hide_notifications=${b01(s.hide_notifications)}\n")
+    out.push_str("max_concurrent=${if s.max_concurrent >= 1 && s.max_concurrent <= 4 { s.max_concurrent } else { 2 }}\n")
+    out.push_str("reduce_motion=${b01(s.reduce_motion)}\n")
+    out.push_str("discovery_dht=${b01(s.discovery_dht)}\n")
+    out.push_str("discovery_pex=${b01(s.discovery_pex)}\n")
+    out.push_str("discovery_lsd=${b01(s.discovery_lsd)}\n")
+    out.push_str("discovery_upnp=${b01(s.discovery_upnp)}\n")
     let v = std.bytes.Bytes.into_vec(move out)
     let path = settings_path()
     let ok = try { std.sys.Fs.write_atomic(path, v.view_of())?; true } catch { _ => false }

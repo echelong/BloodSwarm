@@ -1,0 +1,81 @@
+/// Tunnel policy classification tests (offline, deterministic).
+namespace bloodswarm.policytests
+
+priv fn contains(hay: str, needle: str) -> bool {
+    let h = std.bytes.of_str(hay)
+    let nd = std.bytes.of_str(needle)
+    if nd.len() == 0 || h.len() < nd.len() { return false }
+    let i: u64 = 0
+    while i + nd.len() <= h.len() {
+        let mut_ok = true
+        for j in 0..nd.len() {
+            if h[i + j] != nd[j] { mut_ok = false }
+        }
+        if mut_ok { return true }
+        i += 1
+    }
+    false
+}
+
+test "link classification accepts genuine tunnels and rejects ordinary and virtual interfaces" {
+    let eth = "2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT group default qlen 1000\n    link/ether 00:11:22:33:44:55 brd ff:ff:ff:ff:ff:ff"
+    let wifi = "3: wlan0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP mode DORMANT group default qlen 1000\n    link/ieee802.11/radiotap 00:11:22:33:44:66 brd ff:ff:ff:ff:ff:ff"
+    let bridge = "4: br0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP mode DEFAULT\n    link/ether aa:bb:cc:dd:ee:ff brd ff:ff:ff:ff:ff:ff\n    bridge forward_delay 1500 hello_time 200"
+    let veth = "5: veth0@veth1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP mode DEFAULT\n    link/ether aa:bb:cc:dd:ee:01 brd ff:ff:ff:ff:ff:ff\n    veth addrgenmode eui64"
+    let dummy = "6: dummy0: <BROADCAST,NOARP,UP,LOWER_UP> mtu 1500 qdisc noqueue state UNKNOWN mode DEFAULT\n    link/ether aa:bb:cc:dd:ee:02 brd ff:ff:ff:ff:ff:ff\n    dummy addrgenmode eui64 numtxqueues 1"
+    let loopback = "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN mode DEFAULT\n    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00"
+    let ipip = "2: tunl0@NONE: <NOARP> mtu 1480 qdisc noop state DOWN mode DEFAULT\n    link/ipip 0.0.0.0 brd 0.0.0.0\n    ipip remote any local any"
+    let tun = "3: tun0: <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UNKNOWN mode DEFAULT\n    link/none promiscuity 0\n    tun type tun pi off vnet_hdr off persist off"
+    let tap = "4: tap0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UNKNOWN mode DEFAULT\n    link/ether aa:bb:cc:dd:ee:03 brd ff:ff:ff:ff:ff:ff\n    tun type tap pi off persist off"
+    let ppp = "5: ppp0: <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> mtu 1420 qdisc pfifo_fast state UNKNOWN mode DEFAULT\n    link/ppp 78:aa:bb:cc:dd:ee:ff\n    ppp"
+    let wg = "6: wg0: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 qdisc noqueue state UNKNOWN mode DEFAULT\n    link/none promiscuity 0\n    wireguard addrgenmode none"
+
+    assert bloodswarm.policy.classify_link_output(eth) == "ethernet"
+    assert bloodswarm.policy.classify_link_output(wifi) == "wifi"
+    assert bloodswarm.policy.classify_link_output(bridge) == "bridge"
+    assert bloodswarm.policy.classify_link_output(veth) == "veth"
+    assert bloodswarm.policy.classify_link_output(dummy) == "dummy"
+    assert bloodswarm.policy.classify_link_output(loopback) == "loopback"
+    assert bloodswarm.policy.classify_link_output(ipip) == "ipip"
+    assert bloodswarm.policy.classify_link_output(tun) == "tun"
+    assert bloodswarm.policy.classify_link_output(tap) == "tap"
+    assert bloodswarm.policy.classify_link_output(ppp) == "ppp"
+    assert bloodswarm.policy.classify_link_output(wg) == "wireguard"
+
+    assert !bloodswarm.policy.is_supported_tunnel("ethernet")
+    assert !bloodswarm.policy.is_supported_tunnel("wifi")
+    assert !bloodswarm.policy.is_supported_tunnel("bridge")
+    assert !bloodswarm.policy.is_supported_tunnel("veth")
+    assert !bloodswarm.policy.is_supported_tunnel("dummy")
+    assert !bloodswarm.policy.is_supported_tunnel("loopback")
+    assert !bloodswarm.policy.is_supported_tunnel("ipip")
+    assert bloodswarm.policy.is_supported_tunnel("tun")
+    assert bloodswarm.policy.is_supported_tunnel("tap")
+    assert bloodswarm.policy.is_supported_tunnel("ppp")
+    assert bloodswarm.policy.is_supported_tunnel("wireguard")
+}
+
+test "validation refuses empty and loopback selections before any network use" {
+    provide { bloodswarm.native.NetSys, std.sys.SystemFs, std.sys.SystemProcess } {
+        let (ok1, ip1, err1) = bloodswarm.policy.validate_tunnel("", "")
+        assert !ok1 && err1.len() > 0 && contains(err1, "no bound interface")
+        assert ip1[0] == 0 && ip1[1] == 0 && ip1[2] == 0 && ip1[3] == 0
+        let (ok2, ip2, err2) = bloodswarm.policy.validate_tunnel("lo", "127.0.0.1")
+        assert !ok2 && contains(err2, "loopback")
+        assert ip2[0] == 0 && ip2[1] == 0 && ip2[2] == 0 && ip2[3] == 0
+    }
+}
+
+test "IPv4 parsing validates octets" {
+    let (ok, ip) = bloodswarm.policy.parse_ipv4_text("10.99.0.1")
+    assert ok && ip[0] == 10 && ip[1] == 99 && ip[2] == 0 && ip[3] == 1
+    let (bad1, _) = bloodswarm.policy.parse_ipv4_text("10.99.0")
+    assert !bad1
+    let (bad2, _) = bloodswarm.policy.parse_ipv4_text("10.99.0.256")
+    assert !bad2
+    let (bad3, _) = bloodswarm.policy.parse_ipv4_text("10.99.0.1.5")
+    assert !bad3
+    let (bad4, _) = bloodswarm.policy.parse_ipv4_text("")
+    assert !bad4
+    assert bloodswarm.policy.ipv4_text(ip) == "10.99.0.1"
+}

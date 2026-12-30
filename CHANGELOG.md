@@ -2,6 +2,45 @@
 
 All notable changes to BloodSwarm are documented here. The project uses a `vMAJOR.MINOR.PATCH` scheme; prereleases carry an `-alpha.N` suffix.
 
+## v0.3.0-alpha.1 - 2026-12-30
+
+Performance, download-management and privacy milestone. **Privacy-first. Download-only. Built in Blood.**
+
+### Added
+
+- Detached background worker (`--bloodswarm-worker`, `worker.blood`) with owner-only request/status files, parent-death watchdog, download/metadata/recheck modes, live progress and queue concurrency 1–4.
+- Asynchronous, nonblocking concurrent peer connect (`PendingConn`, audited nonblocking sockets), background verification/write pool, and adaptive request pipeline bounded by measured peer throughput.
+- Pause/resume/restart with deterministic partial staging and automatic recheck; forced-kill recovery; corrupt staged-piece rejection; stalled-network detection; disk-write failure handling.
+- Download management: selective file Include/Skip and priority cycling, queue, Pause/Resume/Stop, Force recheck, Remove (keeps files), Delete downloaded files with confirmation, restart persistence.
+- Tunnel policy module (`policy.blood`): genuine tunnel classification, UP/IPv4/full-default-route-or-def1 validation, bind check, per-second runtime revalidation and fail-closed protection loss on TUN down/replacement/route loss.
+- Magnet metadata retrieval (`metadata.blood`) using only BEP 10 handshake and `ut_metadata` requests; metadata hash verified, never served; unsupported extensions ignored; private torrents disable discovery.
+- Pure v2 (BEP 52) and hybrid v1+v2 parsing/verification; v2 hashing fixed; tracker tier failover; HTTPS tracker path with generated test CA and bound DNS verified; discovery preferences stored separately, default OFF.
+- Blood Neon UI 2.0: live progress/speed/current/peak/average, pieces map, files tab, sources/trackers/privacy inspector, VPN page, queue/status indicators, reduced-motion/session-only/concurrency settings, honest discovery labels (`ON (unavailable)`).
+- Independent suites expanded to 193 checks (`verify.py` + `testns.py` + `run_verified_download.sh`), controlled benchmark (`benchmark.py`, `run_benchmark.sh`), and >5-minute endurance suite (`endurance.py`, `run_endurance.sh`).
+- Policy tests (`policy_tests.blood`) and worker harness (`worker_tests.blood`); CI runs both.
+- KDE UI + production worker integration test (`tests/independent/run_ui_worker_test.sh`): 14/14 checks over isolated `tun0`, HTTPS tracker, public TEST-NET-2 fixture addresses and production request policy; live start, pause, resume, completion, SHA-256 and zero payload upload; real KDE screenshots updated in `docs/`.
+- Benchmark evidence `docs/benchmark-v0.3.0-alpha.1.json` and `docs/BENCHMARK.md`; endurance evidence `docs/endurance-v0.3.0-alpha.1.json` (36/36 checks, 344.8 s soak); UI integration evidence `docs/ui-worker-v0.3.0-alpha.1.json`; release documentation refreshed.
+- Fixed `scripts/update.sh` archive extraction: `install.sh` lives three levels deep inside the release tarball (`root/scripts/install.sh`).
+
+### Fixed
+
+- `engine.check_timeouts` no longer indexes a mutated request vector after a peer timeout (`kill_peer` now deferred to a second pass), preventing a bounds trap under slow/stalled peers.
+- Slow-link pipeline growth no longer causes healthy slow peers to exceed the per-request deadline and get disconnected; the soak at 24,000 B/s completes.
+- BEP 52 v2 piece-layer hashing and hybrid verification corrected; magnet metadata parsing uses bounded `parse_prefix`.
+- Benchmark harness fixes (per-interface seeder binding proxy, seed announce isolation, local upload limit, settle delay, distinct ports).
+
+### Changed
+
+- Package version `0.3.0`; release tag `v0.3.0-alpha.1`; peer-id prefix `-BS0300-`; tracker user-agent `BloodSwarm/0.3.0-alpha.1`.
+- UI statistics now show live worker-measured values; synchronous UI-thread download path removed.
+- Documentation rewritten for the v0.3 architecture, threat model, protocol matrix and test evidence.
+
+### Not included / known gaps
+
+- Real commercial VPN tunnel, real OS suspend/wake and public swarms are **UNVERIFIED**; evidence uses isolated genuine TUN/TLS/DNS with generated fixtures.
+- File-manager drag-and-drop is **BLOCKED** by the Linux host toolkit (no drop event API).
+- No DHT/PEX/LSD/UPnP/NAT-PMP/UDP trackers; discovery preferences store intent only. No speed limits. No independent security audit.
+
 ## v0.2.0-alpha.1 - 2026-12-30
 
 Strictly download-only release. **Privacy-first. Download-only. Built in Blood.**

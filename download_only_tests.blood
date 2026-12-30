@@ -83,7 +83,7 @@ test "main UI and settings expose no upload or seeding control" {
 }
 
 test "policy gate blocks unbound and default-route operation without network use" {
-    provide { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.SystemFs, std.sys.Threads.Live, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let files: Vec<bloodswarm.metainfo.BuildFile> = []
         files.push(bloodswarm.metainfo.BuildFile { name: "gate.bin", data: Vec.filled(16384, 1u8) })
         let raw = bloodswarm.metainfo.build_torrent("gate.bin", 16_384, files, false)?
@@ -91,20 +91,20 @@ test "policy gate blocks unbound and default-route operation without network use
         let sel: Vec<bool> = [true]
         // No interface: blocked before any tracker/socket.
         let p1 = bloodswarm.engine.Policy { test_mode: false, device: "", local_ip: "", allow_http: false, allow_private: false }
-        let c1 = bloodswarm.engine.Config { torrent: t.clone(), destination: "/tmp/bloodswarm-gate-unused", selected: sel.clone(), policy: p1, extra_peers: [], trackers: ["http://127.0.0.1:1/announce"], max_peers: 1, max_duration_ms: 1000 }
+        let c1 = bloodswarm.engine.Config { torrent: t.clone(), destination: "/tmp/bloodswarm-gate-unused", selected: sel.clone(), policy: p1, extra_peers: [], trackers: ["http://127.0.0.1:1/announce"], max_peers: 1, max_duration_ms: 1000, inactivity_timeout_ms: 0, progress_path: "", file_priority: [] }
         let r1 = bloodswarm.engine.download(c1)
         assert r1.state == bloodswarm.engine.STATE_BLOCKED
         assert r1.peers_connected == 0 && r1.trackers_announced == 0 && r1.downloaded_bytes == 0
         // Loopback is never accepted in production mode.
         let p2 = bloodswarm.engine.Policy { test_mode: false, device: "lo", local_ip: "127.0.0.1", allow_http: true, allow_private: true }
-        let c2 = bloodswarm.engine.Config { torrent: t.clone(), destination: "/tmp/bloodswarm-gate-unused", selected: sel.clone(), policy: p2, extra_peers: [], trackers: ["http://127.0.0.1:1/announce"], max_peers: 1, max_duration_ms: 1000 }
+        let c2 = bloodswarm.engine.Config { torrent: t.clone(), destination: "/tmp/bloodswarm-gate-unused", selected: sel.clone(), policy: p2, extra_peers: [], trackers: ["http://127.0.0.1:1/announce"], max_peers: 1, max_duration_ms: 1000, inactivity_timeout_ms: 0, progress_path: "", file_priority: [] }
         let r2 = bloodswarm.engine.download(c2)
         assert r2.state == bloodswarm.engine.STATE_BLOCKED
         // Test mode refuses public endpoints even if allow_private is set.
         let p3 = bloodswarm.engine.Policy { test_mode: true, device: "lo", local_ip: "127.0.0.1", allow_http: true, allow_private: true }
         let ep = bloodswarm.tracker.PeerAddr { ip: [8, 8, 8, 8], port: 6881 }
         let extra: Vec<bloodswarm.tracker.PeerAddr> = [ep]
-        let c3 = bloodswarm.engine.Config { torrent: t.clone(), destination: "/tmp/bloodswarm-gate-unused", selected: sel, policy: p3, extra_peers: extra, trackers: [], max_peers: 1, max_duration_ms: 1000 }
+        let c3 = bloodswarm.engine.Config { torrent: t.clone(), destination: "/tmp/bloodswarm-gate-unused", selected: sel, policy: p3, extra_peers: extra, trackers: [], max_peers: 1, max_duration_ms: 1000, inactivity_timeout_ms: 0, progress_path: "", file_priority: [] }
         let r3 = bloodswarm.engine.download(c3)
         assert r3.state != bloodswarm.engine.STATE_COMPLETED
         assert r3.peers_connected == 0

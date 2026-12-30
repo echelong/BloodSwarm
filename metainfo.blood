@@ -76,6 +76,8 @@ pub struct Torrent {
     pub is_private: bool = false
     pub announce: str = ""
     pub trackers: Vec<str> = []
+    /// announce-list tiers, in declared order, for tier failover.
+    pub tracker_tiers: Vec<Vec<str>> = []
     pub source: str = ""
     /// Per-file v2 piece layer hashes (empty when no layer is available).
     pub v2_layers: Vec<Vec<[u8; 32]>> = []
@@ -88,6 +90,8 @@ pub struct Magnet {
     pub has_v2: bool = false
     pub info_hash_v2: [u8; 32] = [0u8; 32]
     pub trackers: Vec<str> = []
+    /// BEP 9 `x.pe` direct peer hints (IPv4:port strings, validated by the fetcher).
+    pub peers: Vec<str> = []
     pub raw: str = ""
 }
 
@@ -233,20 +237,72 @@ pub fn merkle_root(mut leaves: Vec<[u8; 32]>) -> [u8; 32] needs { bloodswarm.nat
     level[0]
 }
 
-/// SHA-256 Merkle root of 16 KiB blocks of `data`, zero-padded to `piece_length`.
-pub fn piece_root(data: [u8], piece_length: u64) -> [u8; 32] needs { bloodswarm.native.CryptoSys } {
-    let blocks = piece_length / BLOCK_SIZE
-    if blocks == 0 || blocks > 1024 { return [0u8; 32] }
-    let leaves: Vec<[u8; 32]> = []
-    for b in 0..blocks {
-        let start = b * BLOCK_SIZE
-        let blk = Vec.filled(BLOCK_SIZE, 0u8)
-        for k in 0..BLOCK_SIZE {
-            if start + k < data.len() { blk[k] = data[start + k] }
+/// Reduce a layer to a root, padding to a power of two with `pad`.
+priv fn merkle_with_pad(mut leaves: Vec<[u8; 32]>, pad: [u8; 32]) -> [u8; 32] needs { bloodswarm.native.CryptoSys } {
+    if leaves.len() == 0 { return [0u8; 32] }
+    let padded: u64 = 1
+    while padded < leaves.len() { padded = padded * 2 }
+    if padded > 1_048_576 { return [0u8; 32] }
+    while leaves.len() < padded { leaves.push(pad) }
+    let level = leaves.clone()
+    while level.len() > 1 {
+        let next: Vec<[u8; 32]> = []
+        let i: u64 = 0
+        while i < level.len() {
+            let buf = Vec.filled(64, 0u8)
+            for k in 0..32u64 {
+                buf[k] = level[i][k]
+                buf[32 + k] = level[i + 1][k]
+            }
+            next.push(sha256_of(buf.view_of()))
+            i += 2
         }
-        leaves.push(sha256_of(blk.view_of()))
+        level = next
     }
+    level[0]
+}
+
+/// BEP 52 file root: root over piece-layer hashes, padded with the hash of a
+/// piece-sized all-zero leaf subtree.
+pub fn file_root_from_pieces(mut pieces: Vec<[u8; 32]>, piece_length: u64) -> [u8; 32] needs { bloodswarm.native.CryptoSys } {
+    let blocks = piece_length / BLOCK_SIZE
+    if blocks == 0 || blocks > 1024 || (blocks & (blocks - 1)) != 0 { return [0u8; 32] }
+    if pieces.len() == 0 { return [0u8; 32] }
+    let pad_leaves: Vec<[u8; 32]> = []
+    for _b in 0..blocks { pad_leaves.push([0u8; 32]) }
+    let pad = merkle_root(mut pad_leaves)
+    merkle_with_pad(mut pieces, pad)
+}
+
+/// BEP 52 piece hash (the root of the piece's 16 KiB block tree). The last
+/// block hashes only its real bytes; blocks beyond the end are zero hashes.
+/// A single-piece file pads to the next power of two of its blocks, while a
+/// multi-piece file pads every piece to one full piece length.
+pub fn piece_root_at(data: [u8], piece_length: u64, multi_piece: bool) -> [u8; 32] needs { bloodswarm.native.CryptoSys } {
+    let blocks = piece_length / BLOCK_SIZE
+    if blocks == 0 || blocks > 1024 || (blocks & (blocks - 1)) != 0 { return [0u8; 32] }
+    let leaves: Vec<[u8; 32]> = []
+    let b: u64 = 0
+    while b < blocks {
+        let start = b * BLOCK_SIZE
+        if start >= data.len() { break }
+        let end = if start + BLOCK_SIZE < data.len() { start + BLOCK_SIZE } else { data.len() }
+        leaves.push(sha256_of(data[start..end]))
+        b += 1
+    }
+    if leaves.len() == 0 { return [0u8; 32] }
+    let mut_target: u64 = blocks
+    if !multi_piece {
+        mut_target = 1
+        while mut_target < leaves.len() { mut_target = mut_target * 2 }
+    }
+    while leaves.len() < mut_target { leaves.push([0u8; 32]) }
     merkle_root(mut leaves)
+}
+
+/// SHA-256 Merkle root of 16 KiB blocks of `data` for a single-piece file.
+pub fn piece_root(data: [u8], piece_length: u64) -> [u8; 32] needs { bloodswarm.native.CryptoSys } {
+    piece_root_at(data, piece_length, false)
 }
 
 // ---- Parsing ----
@@ -404,29 +460,42 @@ priv fn layer_hashes(d: bloodswarm.bencode.Doc, layers_idx: u64, key: [u8; 32], 
     .None
 }
 
-priv fn load_v2_layers(d: bloodswarm.bencode.Doc, root: u64, mut t: Torrent) fails { MetaError } {
-    let layers_idx = match bloodswarm.bencode.Doc.get(d, root, "piece layers") {
-        .Some(l) => l,
-        .None => {
-            if !t.has_v1 {
-                for fi in 0..t.files.len() {
-                    if t.files[fi].length > 0 && !t.files[fi].is_pad { fail .BadV2 }
-                }
-            }
-            for fi in 0..t.files.len() { t.v2_layers.push([]) }
-            return
-        }
+priv fn load_v2_layers(d: bloodswarm.bencode.Doc, root: u64, mut t: Torrent) needs { bloodswarm.native.CryptoSys } fails { MetaError } {
+    let layers_opt = bloodswarm.bencode.Doc.get(d, root, "piece layers")
+    match layers_opt {
+        .Some(l) => { match d.nodes[l].kind { .Dict => {}, _ => fail .BadV2 } }
+        .None => {}
     }
-    match d.nodes[layers_idx].kind { .Dict => {}, _ => fail .BadV2 }
     for fi in 0..t.files.len() {
         let f = t.files[fi]
         let layer: Vec<[u8; 32]> = []
-        if !f.is_pad && f.length > 0 && f.has_root {
-            let need = ceil_div(f.length, t.piece_length)
-            match layer_hashes(d, layers_idx, f.pieces_root, need)? {
-                .Some(v) => { for k in 0..v.len() { layer.push(v[k]) } }
-                .None => { if !t.has_v1 { fail .BadV2 } }
+        if f.is_pad || f.length == 0 {
+            t.v2_layers.push(layer)
+            continue
+        }
+        if !f.has_root { fail .BadV2 }
+        let need = ceil_div(f.length, t.piece_length)
+        if need == 0 || need > 1_048_576 { fail .BadV2 }
+        match layers_opt {
+            .Some(layers_idx) => {
+                match layer_hashes(d, layers_idx, f.pieces_root, need)? {
+                    .Some(v) => { for k in 0..v.len() { layer.push(v[k]) } }
+                    .None => {
+                        // Single-piece file: the piece hash equals pieces root.
+                        if need == 1 { layer.push(f.pieces_root) } else { fail .BadV2 }
+                    }
+                }
             }
+            .None => {
+                if need == 1 { layer.push(f.pieces_root) } else { fail .BadV2 }
+            }
+        }
+        if layer.len() != need { fail .BadV2 }
+        // The layer's Merkle root over piece hashes must equal this file's pieces root.
+        let chk = layer.clone()
+        let calc = file_root_from_pieces(mut chk, t.piece_length)
+        for k in 0..32u64 {
+            if calc[k] != f.pieces_root[k] { fail .BadV2 }
         }
         t.v2_layers.push(layer)
     }
@@ -498,17 +567,20 @@ pub fn parse(move data: Vec<u8>) -> Torrent needs { bloodswarm.native.CryptoSys 
                                 if doc.nodes[tr].kind == .List {
                                     let n = bloodswarm.bencode.Doc.count(doc, tr)
                                     if n <= 64 {
+                                        let tier_urls: Vec<str> = []
                                         for ui in 0..n {
                                             match list_opt(doc, tr, ui) {
                                                 .Some(u) => {
                                                     if doc.nodes[u].kind == .Bytes {
                                                         let s = bytes_to_str(bloodswarm.bencode.Doc.bytes(doc, u))?
-                                                        add_tracker(mut t, s)
+                                                        add_tracker(mut t, s.clone())
+                                                        tier_urls.push(s)
                                                     }
                                                 }
                                                 .None => {}
                                             }
                                         }
+                                        if tier_urls.len() > 0 { t.tracker_tiers.push(tier_urls) }
                                     }
                                 }
                             }
@@ -573,8 +645,10 @@ pub fn parse(move data: Vec<u8>) -> Torrent needs { bloodswarm.native.CryptoSys 
                 if !ft_files[fi].is_pad { v2_pieces += ceil_div(ft_files[fi].length, pl) }
             }
             if v2_pieces != v1_count { fail .BadV2 }
-            // Attach each v2 file root to the matching v1 file.
+            // Attach each v2 file root to the matching v1 file and verify that
+            // v2 piece ranges start at the matching v1 piece boundary.
             let matched: u64 = 0
+            let mut_v2_so_far: u64 = 0
             for fi in 0..ft_files.len() {
                 if ft_files[fi].is_pad { continue }
                 let want = ft_files[fi].path
@@ -583,6 +657,8 @@ pub fn parse(move data: Vec<u8>) -> Torrent needs { bloodswarm.native.CryptoSys 
                     .Some(v1i) => {
                         t.files[v1i].has_root = ft_files[fi].has_root
                         t.files[v1i].pieces_root = ft_files[fi].pieces_root
+                        if t.files[v1i].first_piece != mut_v2_so_far { fail .BadV2 }
+                        mut_v2_so_far += ceil_div(ft_files[fi].length, pl)
                         matched += 1
                     }
                     .None => {
@@ -591,6 +667,8 @@ pub fn parse(move data: Vec<u8>) -> Torrent needs { bloodswarm.native.CryptoSys 
                         if single_hit && matched == 0 {
                             t.files[0].has_root = ft_files[fi].has_root
                             t.files[0].pieces_root = ft_files[fi].pieces_root
+                            if t.files[0].first_piece != mut_v2_so_far { fail .BadV2 }
+                            mut_v2_so_far += ceil_div(ft_files[fi].length, pl)
                             matched += 1
                         } else {
                             fail .BadV2
@@ -663,10 +741,12 @@ pub fn verify_piece_v1(t: Torrent, index: u64, data: [u8]) -> bool needs { blood
 
 /// Verify a v2 piece payload of file `file_index` against its piece layer hash.
 pub fn verify_piece_v2(t: Torrent, file_index: u64, piece_in_file: u64, data: [u8]) -> bool needs { bloodswarm.native.CryptoSys } {
-    if !t.has_v2 || file_index >= t.v2_layers.len() { return false }
+    if !t.has_v2 || file_index >= t.v2_layers.len() || file_index >= t.files.len() { return false }
     let layer = t.v2_layers[file_index]
     if piece_in_file >= layer.len() { return false }
-    let root = piece_root(data, t.piece_length)
+    let f = t.files[file_index]
+    let multi = f.length > t.piece_length
+    let root = piece_root_at(data, t.piece_length, multi)
     let want = layer[piece_in_file]
     for i in 0..32u64 {
         if root[i] != want[i] { return false }
@@ -679,16 +759,13 @@ pub fn verify_piece(t: Torrent, index: u64, data: [u8]) -> bool needs { bloodswa
     if t.has_v1 {
         if !verify_piece_v1(t, index, data) { return false }
         if t.has_v2 {
-            let g_off = index * t.piece_length
             for fi in 0..t.files.len() {
                 let f = t.files[fi]
-                if f.is_pad || f.length == 0 { continue }
-                if f.offset == g_off && fi < t.v2_layers.len() {
+                if f.is_pad || f.length == 0 || fi >= t.v2_layers.len() { continue }
+                if index >= f.first_piece && index < f.first_piece + f.piece_count {
                     let layer = t.v2_layers[fi]
-                    if layer.len() > 0 {
-                        let local = index - f.first_piece
-                        if local < layer.len() && !verify_piece_v2(t, fi, local, data) { return false }
-                    }
+                    let local = index - f.first_piece
+                    if layer.len() == 0 || local >= layer.len() || !verify_piece_v2(t, fi, local, data) { return false }
                     break
                 }
             }
@@ -835,6 +912,22 @@ pub fn parse_magnet(uri: str) -> Magnet fails { MetaError } {
                                 for k in 0..m.trackers.len() { if m.trackers[k] == u { dup = true } }
                                 if !dup { m.trackers.push(u.clone()) }
                             }
+                        } else if key == "x.pe" {
+                            // BEP 9 direct peer hint: IPv4:port only, counted and bounded.
+                            let dec = pct_decode(val)?
+                            let u = bytes_to_str(dec.view_of())?
+                            let ub = std.bytes.of_str(u)
+                            let colon: u64 = 0xFFFF_FFFF_FFFF_FFFF
+                            for k in 0..ub.len() {
+                                if ub[k] == ':' && colon == 0xFFFF_FFFF_FFFF_FFFF { colon = k }
+                            }
+                            if colon != 0xFFFF_FFFF_FFFF_FFFF && colon > 0 && colon < ub.len() - 1 && m.peers.len() < 32 {
+                                let port_ok = true
+                                for k in colon + 1..ub.len() {
+                                    if ub[k] < '0' || ub[k] > '9' { port_ok = false }
+                                }
+                                if port_ok { m.peers.push(u.clone()) }
+                            }
                         }
                     }
                     .None => {}
@@ -845,6 +938,43 @@ pub fn parse_magnet(uri: str) -> Magnet fails { MetaError } {
     }
     if !m.has_v1 && !m.has_v2 { fail .BadMagnet }
     m
+}
+
+// ---- BEP 9 metadata helpers ----
+
+/// Verify a fetched info-dictionary against the magnet identifiers before wrapping it.
+pub fn verify_metadata_hashes(info_bytes: [u8], has_v1: bool, want_v1: [u8; 20], has_v2: bool, want_v2: [u8; 32]) -> bool needs { bloodswarm.native.CryptoSys } {
+    if info_bytes.len() == 0 || info_bytes.len() > 32 * 1024 * 1024 { return false }
+    if !has_v1 && !has_v2 { return false }
+    if has_v1 {
+        let h = sha1_of(info_bytes)
+        for i in 0..20u64 { if h[i] != want_v1[i] { return false } }
+    }
+    if has_v2 {
+        let h2 = sha256_of(info_bytes)
+        for i in 0..32u64 { if h2[i] != want_v2[i] { return false } }
+    }
+    true
+}
+
+/// Wrap a verified info dictionary in a torrent file with optional announce-list tiers.
+pub fn wrap_metadata(info_bytes: [u8], trackers: Vec<str>) -> Vec<u8> fails { bloodswarm.bencode.Error } {
+    let root = bloodswarm.bencode.DictBuilder.new()
+    if trackers.len() > 0 {
+        root.bytes("announce", std.bytes.of_str(trackers[0]))?
+        let items: Vec<Vec<u8>> = []
+        for i in 0..trackers.len() {
+            if i >= 32 { break }
+            let enc = std.bytes.Bytes.new()
+            bloodswarm.bencode.encode_str(mut enc, trackers[i])
+            items.push(std.bytes.Bytes.into_vec(move enc))
+        }
+        let inner = bloodswarm.bencode.encode_list(items)
+        let tiers: Vec<Vec<u8>> = [inner]
+        root.raw("announce-list", bloodswarm.bencode.encode_list(tiers).view_of())?
+    }
+    root.raw("info", info_bytes)?
+    root.finish()
 }
 
 // ---- Torrent creation ----
@@ -908,15 +1038,16 @@ pub fn build_torrent(name: str, piece_length: u64, files: Vec<BuildFile>, hybrid
     let single_data = files[0].data
     if hybrid {
         let dlen = single_data.len()
+        let multi = dlen > piece_length
         let off: u64 = 0
         while off < dlen {
             let end = if off + piece_length < dlen { off + piece_length } else { dlen }
-            v2_layer.push(piece_root(single_data[off..end], piece_length))
+            v2_layer.push(piece_root_at(single_data[off..end], piece_length, multi))
             off = end
         }
     }
     let layer_for_root = v2_layer.clone()
-    let root_hash = merkle_root(mut layer_for_root)
+    let root_hash = file_root_from_pieces(mut layer_for_root, piece_length)
 
     // Info dictionary: keys strictly in canonical byte order.
     let info = bloodswarm.bencode.DictBuilder.new()

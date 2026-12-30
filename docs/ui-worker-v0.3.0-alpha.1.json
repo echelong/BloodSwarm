@@ -1,0 +1,392 @@
+{
+  "ok": true,
+  "checks": [
+    {
+      "name": "ui: production release window launched in isolated TUN namespace",
+      "ok": true,
+      "detail": "{2d2c0551-d341-471f-86ff-4452a72e010f}"
+    },
+    {
+      "name": "ui: Choose VPN validates genuine tun0 via production policy",
+      "ok": true,
+      "detail": "destination=/tmp/bs-ui-test/ui-home/Downloads\nselected_interface=tun0\nsession_only=0\nhide_notifications=1\nmax_concurrent=2\nreduce_motion=0\ndiscovery_dht=0\ndiscovery_pex=0\ndiscovery_lsd=0\ndiscovery_upnp=0\n"
+    },
+    {
+      "name": "ui: Start / Resume button visible after tunnel validation",
+      "ok": true,
+      "detail": [
+        958,
+        675,
+        917
+      ]
+    },
+    {
+      "name": "ui: Start launches production worker; live status running with verified piece",
+      "ok": true,
+      "detail": {
+        "state": "1",
+        "running": "1",
+        "info_hash": "19c36e63388a25a90e274f9b9e7c66616930af9d",
+        "pieces_total": "19",
+        "pieces_selected": "19",
+        "pieces_verified": "1",
+        "total_download_bytes": "600000",
+        "verified_bytes": "32768",
+        "downloaded_bytes": "32768",
+        "resumed_pieces": "0",
+        "resumed_bytes": "0",
+        "speed_bps": "65536",
+        "peak_speed_bps": "65536",
+        "avg_speed_bps": "43632",
+        "elapsed_ms": "751",
+        "sources_active": "1",
+        "sources_connected": "1",
+        "peers_failed": "0",
+        "slow_peers_replaced": "0",
+        "refused_requests": "0",
+        "file_payload_bytes_sent": "0",
+        "control_bytes_sent": "209",
+        "control_msgs_sent": "9",
+        "piece_msgs_sent": "0",
+        "forbidden_attempts": "0",
+        "listening_sockets": "0",
+        "trackers_announced": "1",
+        "tracker_errors": "0",
+        "tracker_ok": "1",
+        "tracker_status": "https://tracker.bloodswarm.test:43197/announce: ok (interval 15s; peers 1)",
+        "completed_reported": "0",
+        "protection_lost": "0",
+        "stalled": "0",
+        "resumable": "0",
+        "heartbeat_ms": "1798666378090",
+        "error": "",
+        "piece_map": "1222222222222222222",
+        "tracker_line": "https://tracker.bloodswarm.test:43197/announce: ok (interval 15s; peers 1)"
+      }
+    },
+    {
+      "name": "ui: worker request has production policy (no test_mode/allow_http) and tun0 binding",
+      "ok": true,
+      "detail": "mode=download\ntorrent_path=/tmp/bs-ui-test/ui-home/state/bloodswarm/torrents/19c36e63388a25a90e274f9b9e7c66616930af9d.torrent\ndest=/tmp/bs-ui-test/ui-home/Downloads\nselected=\npriority=2\nmax_peers=24\ninactivity_ms=60000\ndevice=tun0\nlocal_ip=10.99.0.1\n"
+    },
+    {
+      "name": "ui: worker keeps downloading with zero payload sent",
+      "ok": true,
+      "detail": "0"
+    },
+    {
+      "name": "ui: Pause stops worker cleanly and preserves resumable status",
+      "ok": true,
+      "detail": {
+        "state": "5",
+        "running": "0",
+        "info_hash": "19c36e63388a25a90e274f9b9e7c66616930af9d",
+        "pieces_total": "19",
+        "pieces_selected": "19",
+        "pieces_verified": "3",
+        "total_download_bytes": "600000",
+        "verified_bytes": "98304",
+        "downloaded_bytes": "98304",
+        "resumed_pieces": "0",
+        "resumed_bytes": "0",
+        "speed_bps": "0",
+        "peak_speed_bps": "65536",
+        "avg_speed_bps": "42208",
+        "elapsed_ms": "2329",
+        "sources_active": "0",
+        "sources_connected": "1",
+        "peers_failed": "0",
+        "slow_peers_replaced": "0",
+        "refused_requests": "0",
+        "file_payload_bytes_sent": "0",
+        "control_bytes_sent": "248",
+        "control_msgs_sent": "12",
+        "piece_msgs_sent": "0",
+        "forbidden_attempts": "0",
+        "listening_sockets": "0",
+        "trackers_announced": "1",
+        "tracker_errors": "0",
+        "tracker_ok": "1",
+        "tracker_status": "https://tracker.bloodswarm.test:43197/announce: ok (interval 15s; peers 1)",
+        "completed_reported": "0",
+        "protection_lost": "0",
+        "stalled": "0",
+        "resumable": "1",
+        "heartbeat_ms": "1798666379668",
+        "error": "",
+        "piece_map": "1112222222222222222",
+        "tracker_line": "https://tracker.bloodswarm.test:43197/announce: ok (interval 15s; peers 1)"
+      }
+    },
+    {
+      "name": "ui: paused transfer keeps deterministic partial staging",
+      "ok": true,
+      "detail": [
+        "/tmp/bs-ui-test/ui-home/Downloads/.bloodswarm-partial-19c36e63388a25a9"
+      ]
+    },
+    {
+      "name": "ui: Resume restarts worker after pause",
+      "ok": true,
+      "detail": {
+        "state": "1",
+        "running": "1",
+        "info_hash": "19c36e63388a25a90e274f9b9e7c66616930af9d",
+        "pieces_total": "19",
+        "pieces_selected": "19",
+        "pieces_verified": "3",
+        "total_download_bytes": "600000",
+        "verified_bytes": "98304",
+        "downloaded_bytes": "16384",
+        "resumed_pieces": "3",
+        "resumed_bytes": "98304",
+        "speed_bps": "65274",
+        "peak_speed_bps": "65274",
+        "avg_speed_bps": "32637",
+        "elapsed_ms": "502",
+        "sources_active": "1",
+        "sources_connected": "1",
+        "peers_failed": "0",
+        "slow_peers_replaced": "0",
+        "refused_requests": "0",
+        "file_payload_bytes_sent": "0",
+        "control_bytes_sent": "209",
+        "control_msgs_sent": "9",
+        "piece_msgs_sent": "0",
+        "forbidden_attempts": "0",
+        "listening_sockets": "0",
+        "trackers_announced": "1",
+        "tracker_errors": "0",
+        "tracker_ok": "1",
+        "tracker_status": "https://tracker.bloodswarm.test:43197/announce: ok (interval 15s; peers 1)",
+        "completed_reported": "0",
+        "protection_lost": "0",
+        "stalled": "0",
+        "resumable": "0",
+        "heartbeat_ms": "1798666383319",
+        "error": "",
+        "piece_map": "1112222222222222222",
+        "tracker_line": "https://tracker.bloodswarm.test:43197/announce: ok (interval 15s; peers 1)"
+      }
+    },
+    {
+      "name": "ui: worker completes over HTTPS production path",
+      "ok": true,
+      "detail": {
+        "state": "2",
+        "running": "0",
+        "info_hash": "19c36e63388a25a90e274f9b9e7c66616930af9d",
+        "pieces_total": "19",
+        "pieces_selected": "19",
+        "pieces_verified": "19",
+        "total_download_bytes": "600000",
+        "verified_bytes": "600000",
+        "downloaded_bytes": "501696",
+        "resumed_pieces": "3",
+        "resumed_bytes": "98304",
+        "speed_bps": "65536",
+        "peak_speed_bps": "137513",
+        "avg_speed_bps": "49667",
+        "elapsed_ms": "10101",
+        "sources_active": "0",
+        "sources_connected": "1",
+        "peers_failed": "0",
+        "slow_peers_replaced": "0",
+        "refused_requests": "0",
+        "file_payload_bytes_sent": "0",
+        "control_bytes_sent": "605",
+        "control_msgs_sent": "33",
+        "piece_msgs_sent": "0",
+        "forbidden_attempts": "0",
+        "listening_sockets": "0",
+        "trackers_announced": "2",
+        "tracker_errors": "0",
+        "tracker_ok": "1",
+        "tracker_status": "https://tracker.bloodswarm.test:43197/announce: ok (interval 15s; peers 1)",
+        "completed_reported": "1",
+        "protection_lost": "0",
+        "stalled": "0",
+        "resumable": "0",
+        "heartbeat_ms": "1798666392918",
+        "error": "",
+        "piece_map": "1111111111111111111",
+        "tracker_line": "https://tracker.bloodswarm.test:43197/announce: ok (interval 15s; peers 1)"
+      }
+    },
+    {
+      "name": "ui: completed file matches expected SHA-256 in isolated Downloads",
+      "ok": true,
+      "detail": {
+        "keys": [
+          "ui.bin"
+        ],
+        "len": 600000
+      }
+    },
+    {
+      "name": "ui: zero payload upload across UI-driven transfer",
+      "ok": true,
+      "detail": "0"
+    },
+    {
+      "name": "ui: tracker observed started and completed announces with uploaded=0 and port=0",
+      "ok": true,
+      "detail": [
+        {
+          "peer_id_prefix": "-BS0300-",
+          "is_bloodswarm": true,
+          "uploaded": 0,
+          "downloaded": 0,
+          "left": 600000,
+          "port": 0,
+          "event": "started",
+          "compact": "1"
+        },
+        {
+          "peer_id_prefix": "-BS0300-",
+          "is_bloodswarm": true,
+          "uploaded": 0,
+          "downloaded": 98304,
+          "left": 501696,
+          "port": 0,
+          "event": "started",
+          "compact": "1"
+        },
+        {
+          "peer_id_prefix": "-BS0300-",
+          "is_bloodswarm": true,
+          "uploaded": 0,
+          "downloaded": 600000,
+          "left": 0,
+          "port": 0,
+          "event": "completed",
+          "compact": "1"
+        }
+      ]
+    },
+    {
+      "name": "ui: protocol proxy saw only allowed client messages and zero client payload bytes",
+      "ok": true,
+      "detail": {
+        "c2s_msgs": {
+          "2": 2,
+          "6": 41,
+          "3": 2
+        },
+        "payload": 0
+      }
+    }
+  ],
+  "failed": [],
+  "result": {
+    "host": {
+      "geometry": {
+        "id": "{2d2c0551-d341-471f-86ff-4452a72e010f}",
+        "x": 560,
+        "y": 1313,
+        "w": 1440,
+        "h": 928
+      },
+      "selected_interface": "destination=/tmp/bs-ui-test/ui-home/Downloads\nselected_interface=tun0\nsession_only=0\nhide_notifications=1\nmax_concurrent=2\nreduce_motion=0\ndiscovery_dht=0\ndiscovery_pex=0\ndiscovery_lsd=0\ndiscovery_upnp=0\n",
+      "start_click": {
+        "img": [
+          958,
+          675
+        ],
+        "global": [
+          1453,
+          1923
+        ]
+      },
+      "running_status": {
+        "state": "1",
+        "running": "1",
+        "pieces_verified": "1",
+        "pieces_selected": "19",
+        "downloaded_bytes": "32768",
+        "verified_bytes": "32768",
+        "speed_bps": "65536",
+        "file_payload_bytes_sent": "0",
+        "error": ""
+      },
+      "worker_request": "mode=download\ntorrent_path=/tmp/bs-ui-test/ui-home/state/bloodswarm/torrents/19c36e63388a25a90e274f9b9e7c66616930af9d.torrent\ndest=/tmp/bs-ui-test/ui-home/Downloads\nselected=\npriority=2\nmax_peers=24\ninactivity_ms=60000\ndevice=tun0\nlocal_ip=10.99.0.1\n",
+      "paused_status": {
+        "state": "5",
+        "running": "0",
+        "pieces_verified": "3",
+        "resumable": "1",
+        "file_payload_bytes_sent": "0",
+        "error": ""
+      },
+      "final_status": {
+        "state": "2",
+        "running": "0",
+        "pieces_verified": "19",
+        "pieces_selected": "19",
+        "verified_bytes": "600000",
+        "total_download_bytes": "600000",
+        "completed_reported": "1",
+        "file_payload_bytes_sent": "0",
+        "piece_msgs_sent": "0",
+        "listening_sockets": "0",
+        "tracker_status": "https://tracker.bloodswarm.test:43197/announce: ok (interval 15s; peers 1)",
+        "error": ""
+      }
+    },
+    "final_status": {
+      "state": "2",
+      "running": "0",
+      "pieces_verified": "19",
+      "pieces_selected": "19",
+      "verified_bytes": "600000",
+      "total_download_bytes": "600000",
+      "completed_reported": "1",
+      "file_payload_bytes_sent": "0",
+      "piece_msgs_sent": "0",
+      "listening_sockets": "0",
+      "tracker_status": "https://tracker.bloodswarm.test:43197/announce: ok (interval 15s; peers 1)",
+      "error": ""
+    },
+    "tracker_records": [
+      {
+        "peer_id_prefix": "-BS0300-",
+        "is_bloodswarm": true,
+        "uploaded": 0,
+        "downloaded": 0,
+        "left": 600000,
+        "port": 0,
+        "event": "started",
+        "compact": "1"
+      },
+      {
+        "peer_id_prefix": "-BS0300-",
+        "is_bloodswarm": true,
+        "uploaded": 0,
+        "downloaded": 98304,
+        "left": 501696,
+        "port": 0,
+        "event": "started",
+        "compact": "1"
+      },
+      {
+        "peer_id_prefix": "-BS0300-",
+        "is_bloodswarm": true,
+        "uploaded": 0,
+        "downloaded": 600000,
+        "left": 0,
+        "port": 0,
+        "event": "completed",
+        "compact": "1"
+      }
+    ],
+    "proxy": {
+      "c2s_msgs": {
+        "2": 2,
+        "6": 41,
+        "3": 2
+      },
+      "c2s_piece_payload_bytes": 0,
+      "s2c_piece_frames": 39
+    }
+  }
+}

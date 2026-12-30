@@ -42,7 +42,7 @@ pub struct ProbeResult {
 
 priv fn peer_id_random() -> [u8; 20] needs { bloodswarm.native.NetSys } {
     let id = [0u8; 20]
-    let prefix = std.bytes.of_str("-BS0200-")
+    let prefix = std.bytes.of_str("-BS0300-")
     for i in 0..8u64 { id[i] = prefix[i] }
     let _ = try { bloodswarm.native.fill_random(mut id[8..20])?; true } catch { _ => false }
     id

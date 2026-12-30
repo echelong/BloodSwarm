@@ -23,6 +23,17 @@ pub const POLLHUP: i16 = 16
 pub const SHUT_RDWR: i32 = 2
 pub const O_NONBLOCK: i32 = 2048
 pub const O_CLOEXEC: i32 = 524288
+pub const O_RDONLY: i32 = 0
+pub const O_RDWR: i32 = 2
+pub const O_CREAT: i32 = 64
+
+/// Accounting for real socket creation at the network boundary. The engine
+/// reports these measured values instead of hardcoded counters.
+pub struct SocketAudit {
+    pub tcp_opened: u64 = 0
+    pub udp_opened: u64 = 0
+    pub listeners_created: u64 = 0
+}
 pub const SOCK_NONBLOCK: i32 = 2048
 pub const SOCK_CLOEXEC: i32 = 524288
 pub const IFF_UP: u32 = 1
@@ -86,6 +97,9 @@ pub shareable extern service NetSys {
     fn chmod(@ptr path: [u8], mode: u32) -> i32 = "chmod";
     fn creat(@ptr path: [u8], mode: u32) -> i32 = "creat";
     fn pwrite(fd: i32, @ptr data: [u8], count: u64, offset: i64) -> i64 fails { std.os.Errno } = "pwrite";
+    fn pread(fd: i32, @ptr mut data: [u8], count: u64, offset: i64) -> i64 fails { std.os.Errno } = "pread";
+    fn open(@ptr path: [u8], flags: i32, mode: u32) -> i32 = "open";
+    fn link(@ptr from: [u8], @ptr to: [u8]) -> i32 = "link";
     fn fsync(fd: i32) -> i32 = "fsync";
     fn ftruncate(fd: i32, length: i64) -> i32 = "ftruncate";
 }
@@ -313,6 +327,34 @@ pub fn tcp_socket() -> i32 needs { NetSys } fails { std.os.Errno } {
     NetSys.socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)?
 }
 
+/// Audited outbound TCP socket open. Increments `tcp_opened` at the syscall boundary.
+pub fn tcp_socket_audited(mut audit: SocketAudit) -> i32 needs { NetSys } fails { std.os.Errno } {
+    let fd = tcp_socket()?
+    audit.tcp_opened += 1
+    fd
+}
+
+/// Audited nonblocking outbound TCP socket used for concurrent peer connects.
+pub fn tcp_socket_nonblock_audited(mut audit: SocketAudit) -> i32 needs { NetSys } fails { std.os.Errno } {
+    let fd = NetSys.socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)?
+    audit.tcp_opened += 1
+    fd
+}
+
+/// Audited UDP socket open, used by the bound resolver path.
+pub fn udp_socket_v4_audited(mut audit: SocketAudit) -> i32 needs { NetSys } fails { std.os.Errno } {
+    let fd = udp_socket_v4()?
+    audit.udp_opened += 1
+    fd
+}
+
+/// Audited listener creation. The download engine never calls this; the report
+/// exposes the measured count from the same socket audit record.
+pub fn listen_fd_audited(fd: i32, backlog: i32, mut audit: SocketAudit) -> () needs { NetSys } fails { std.os.Errno } {
+    audit.listeners_created += 1
+    listen_fd(fd, backlog)?
+}
+
 pub fn tcp_socket_v6() -> i32 needs { NetSys } fails { std.os.Errno } {
     NetSys.socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0)?
 }
@@ -404,11 +446,29 @@ pub fn send_all(fd: i32, data: [u8]) -> () needs { NetSys } fails { std.os.Errno
     let total = data.len()
     let off: u64 = 0
     while off < total {
-        let n: i64 = try {
-            NetSys.send(fd, data[off..total], total - off, MSG_NOSIGNAL)?
-        } catch {
-            std.os.Errno { code } => if code == std.os.EINTR { 0i64 } else { fail Err(code) },
+        let n: i64 = 0
+        let again = true
+        let spins: u64 = 0
+        while again && spins < 10_000 {
+            spins += 1
+            again = false
+            try {
+                n = NetSys.send(fd, data[off..total], total - off, MSG_NOSIGNAL)?
+            } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR {
+                        again = true
+                    } else if code == 11 {
+                        // EAGAIN on a nonblocking socket: wait for room and retry.
+                        let _ = wait_fd(fd, POLLOUT, 1000)
+                        again = true
+                    } else {
+                        fail Err(code)
+                    }
+                },
+            }
         }
+        if again { fail Err(std.os.EIO) }
         if n < 0 { fail Err(std.os.EIO) }
         if n == 0 { fail Err(std.os.EPIPE) }
         off += n.to_u64()
@@ -606,6 +666,40 @@ pub fn chmod_file_private(path: str) -> bool needs { NetSys } {
 pub fn fs_creat(path: str) -> i32 needs { NetSys } {
     let z = c_path(path)
     NetSys.creat(z.view_of(), 0o600u32)
+}
+
+/// Open an existing private staging file for read/write, or create it 0600.
+/// Existing bytes are preserved so verified progress survives restarts.
+pub fn fs_open_rw_create(path: str) -> i32 needs { NetSys } {
+    let z = c_path(path)
+    NetSys.open(z.view_of(), O_RDWR | O_CREAT | O_CLOEXEC, 0o600u32)
+}
+
+/// Open a file read-only for resume recheck.
+pub fn fs_open_ro(path: str) -> i32 needs { NetSys } {
+    let z = c_path(path)
+    NetSys.open(z.view_of(), O_RDONLY | O_CLOEXEC, 0u32)
+}
+
+/// Read exactly buf.len() bytes at offset. Returns false on short read or error.
+pub fn fs_pread_all(fd: i32, mut buf: [u8], offset: u64) -> bool needs { NetSys } {
+    let total = buf.len()
+    if total == 0 { return true }
+    let off: u64 = 0
+    while off < total {
+        let n: i64 = try { NetSys.pread(fd, mut buf[off..total], total - off, (offset + off).to_i64())? } catch { _ => return false }
+        if n <= 0 { return false }
+        off += n.to_u64()
+    }
+    true
+}
+
+/// Publish a finished file without overwriting an existing destination.
+/// link(2) fails with EEXIST when `to` already exists.
+pub fn fs_link_noreplace(from: str, to: str) -> bool needs { NetSys } {
+    let a = c_path(from)
+    let b = c_path(to)
+    NetSys.link(a.view_of(), b.view_of()) == 0
 }
 
 pub fn fs_pwrite_all(fd: i32, data: [u8], offset: u64) -> bool needs { NetSys } {

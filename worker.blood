@@ -1,0 +1,504 @@
+/// Hidden background worker process for BloodSwarm.
+///
+/// The UI starts one detached worker per active job (bounded by the concurrency
+/// setting). The worker reads a private request file, runs the download-only
+/// engine / BEP 9-10 metadata fetcher / local recheck, writes progress
+/// atomically for the UI to poll, and exits on completion, cancellation, tunnel
+/// protection loss or parent-UI death (so no orphan worker keeps running).
+namespace bloodswarm.worker
+
+pub const FLAG: str = "--bloodswarm-worker"
+
+pub struct Request {
+    pub mode: str = "download"
+    pub dest: str = ""
+    pub device: str = ""
+    pub local_ip: str = ""
+    pub torrent_path: str = ""
+    pub magnet: str = ""
+    pub selected: str = ""
+    pub priority: str = ""
+    pub max_peers: u64 = 24
+    pub inactivity_ms: u64 = 60_000
+    pub trackers: Vec<str> = []
+    pub test_mode: bool = false
+    pub allow_http: bool = false
+    pub allow_private: bool = false
+}
+
+priv fn b01(x: bool) -> str { if x { "1" } else { "0" } }
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.lstat(path)?; true } catch { _ => false }
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } {
+    let r = try { std.sys.Fs.read_regular_bounded(path, 262_144)? } catch { _ => return "" }
+    std.text.from_utf8_lossy(r.view_of())
+}
+
+priv fn write_private(path: str, bytes: [u8]) -> bool needs { std.sys.Fs, bloodswarm.native.NetSys } {
+    let ok = try { std.sys.Fs.write_atomic(path, bytes)?; true } catch { _ => false }
+    if ok { let _ = bloodswarm.native.chmod_file_private(path) }
+    ok
+}
+
+priv fn has(hay: str, needle: str) -> bool {
+    let h = std.bytes.of_str(hay)
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0 || h.len() < n.len() { return false }
+    let i: u64 = 0
+    while i + n.len() <= h.len() {
+        let ok = true
+        for j in 0..n.len() { if h[i + j] != n[j] { ok = false } }
+        if ok { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn test_policy_allowed() -> bool needs { std.sys.Env } {
+    let v = try { std.os.env("BLOODSWARM_TEST_HARNESS")? } catch { _ => "" }
+    v == "1"
+}
+
+priv fn one_line(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '\n' || c == '\r' { out.push_byte(' ') } else if c >= 32 && c != 127 { out.push_byte(c) }
+    }
+    let v = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+priv fn parse_request(text: str) -> Request {
+    let r = Request {}
+    let b = std.bytes.of_str(text)
+    let start: u64 = 0
+    for i in 0..b.len() + 1u64 {
+        if i == b.len() || b[i] == '\n' {
+            if i > start {
+                let line = std.text.from_utf8_lossy(b[start..i])
+                let lb = std.bytes.of_str(line)
+                let eq: u64 = 0xFFFF_FFFF_FFFF_FFFF
+                for k in 0..lb.len() {
+                    if lb[k] == '=' && eq == 0xFFFF_FFFF_FFFF_FFFF { eq = k }
+                }
+                if eq != 0xFFFF_FFFF_FFFF_FFFF {
+                    let key = std.text.from_utf8_lossy(lb[0..eq])
+                    let val = std.text.from_utf8_lossy(lb[eq + 1..lb.len()])
+                    if key == "mode" { r.mode = val.clone() }
+                    else if key == "dest" { r.dest = val.clone() }
+                    else if key == "device" { r.device = val.clone() }
+                    else if key == "local_ip" { r.local_ip = val.clone() }
+                    else if key == "torrent_path" { r.torrent_path = val.clone() }
+                    else if key == "magnet" { r.magnet = val.clone() }
+                    else if key == "selected" { r.selected = val.clone() }
+                    else if key == "priority" { r.priority = val.clone() }
+                    else if key == "max_peers" {
+                        let n = parse_dec(val)
+                        if n >= 1 && n <= 64 { r.max_peers = n }
+                    } else if key == "inactivity_ms" {
+                        let n = parse_dec(val)
+                        if n >= 1000 && n <= 86_400_000 { r.inactivity_ms = n }
+                    } else if key == "tracker" {
+                        if r.trackers.len() < 64 && val.len() > 0 { r.trackers.push(val.clone()) }
+                    } else if key == "test_mode" { r.test_mode = val == "1"
+                    } else if key == "allow_http" { r.allow_http = val == "1"
+                    } else if key == "allow_private" { r.allow_private = val == "1" }
+                }
+            }
+            start = i + 1
+        }
+    }
+    r
+}
+
+priv fn parse_dec(s: str) -> u64 {
+    let b = std.bytes.of_str(s)
+    let n: u64 = 0
+    for i in 0..b.len() {
+        if b[i] < '0' || b[i] > '9' { return 0 }
+        n = n * 10 + (b[i] - '0').to_u64()
+        if n > 1_000_000_000_000u64 { return 0 }
+    }
+    n
+}
+
+priv fn digit_byte(s: str, ix: u64) -> u8 {
+    let b = std.bytes.of_str(s)
+    if ix >= b.len() { return 0 }
+    let c = b[ix]
+    if c >= '0' && c <= '9' { (c - '0') } else { 0u8 }
+}
+
+struct MonitorArgs {
+    dir: str = ""
+    done_path: str = ""
+}
+
+/// Watches the UI parent; if the UI disappears, writes the cancel marker so the
+/// transfer stops gracefully and verified pieces stay on disk.
+priv fn monitor_parent(a: MonitorArgs) needs { std.sys.Fs, std.sys.Clock } {
+    let cancel_path = "${a.dir}/cancel"
+    loop {
+        std.time.sleep(std.time.millis(500))
+        if path_exists(a.done_path) { return }
+        let stat = read_text("/proc/self/stat")
+        if stat.len() == 0 {
+            let one = std.bytes.of_str("1")
+            let _ = try { std.sys.Fs.write_atomic(cancel_path.clone(), one.view_of())?; true } catch { _ => false }
+            return
+        }
+        let b = std.bytes.of_str(stat)
+        let mut_rp: u64 = 0xFFFF_FFFF_FFFF_FFFF
+        for i in 0..b.len() {
+            if b[i] == ')' { mut_rp = i }
+        }
+        if mut_rp == 0xFFFF_FFFF_FFFF_FFFF { return }
+        // After ") " fields are: state, ppid, ...
+        let rest = b[mut_rp + 1..b.len()]
+        let p1: u64 = 0
+        while p1 < rest.len() && rest[p1] == ' ' { p1 += 1 }
+        let p2 = p1
+        while p2 < rest.len() && rest[p2] != ' ' { p2 += 1 }
+        let p3 = p2
+        while p3 < rest.len() && rest[p3] == ' ' { p3 += 1 }
+        let p4 = p3
+        while p4 < rest.len() && rest[p4] != ' ' && rest[p4] != '\n' { p4 += 1 }
+        if p4 <= p3 { return }
+        let ppid_s = std.text.from_utf8_lossy(rest[p3..p4])
+        let ppid = parse_dec(ppid_s)
+        if ppid <= 1 || !path_exists("/proc/${ppid}") {
+            let one = std.bytes.of_str("1")
+            let _ = try { std.sys.Fs.write_atomic(cancel_path.clone(), one.view_of())?; true } catch { _ => false }
+            return
+        }
+    }
+}
+
+priv fn write_simple_status(status_path: str, state: u8, error: str, extra: str) needs { std.sys.Fs, bloodswarm.native.NetSys } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("state=${state}\n")
+    out.push_str("running=${b01(state == 1u8)}\n")
+    out.push_str("error=${one_line(error)}\n")
+    out.push_str(extra)
+    let v = std.bytes.Bytes.into_vec(move out)
+    let _ = write_private(status_path, v.view_of())
+}
+
+priv fn run_metadata(req: Request, dir: str, status_path: str, cancel_path: str) -> u8 needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let m = try { bloodswarm.metainfo.parse_magnet(req.magnet)? } catch { e => {
+        write_simple_status(status_path, 3, "invalid magnet link", "phase=1\nrole=metadata\n")
+        return 1u8
+    } }
+    let mut_tr: Vec<str> = []
+    for i in 0..m.trackers.len() { mut_tr.push(m.trackers[i].clone()) }
+    let test_ok = req.test_mode && test_policy_allowed()
+    let policy = bloodswarm.engine.Policy { test_mode: test_ok, device: req.device.clone(), local_ip: req.local_ip.clone(), allow_http: req.allow_http && test_ok, allow_private: req.allow_private && test_ok }
+    let _ = policy
+    let cfg = bloodswarm.metadata.Config { magnet: m, device: req.device.clone(), local_ip: req.local_ip.clone(), test_mode: test_ok, allow_http: req.allow_http && test_ok, allow_private: req.allow_private && test_ok, trackers: mut_tr, progress_path: status_path.clone(), cancel_path: cancel_path.clone() }
+    let r = bloodswarm.metadata.fetch(cfg)
+    if r.ok {
+        let fetched = "${dir}/fetched.torrent"
+        if !write_private(fetched.clone(), r.torrent_bytes.view_of()) {
+            write_simple_status(status_path, 3, "metadata verified but could not be saved privately", "phase=1\nrole=metadata\n")
+            return 1u8
+        }
+        let extra = std.bytes.Bytes.new()
+        extra.push_str("phase=1\nrole=metadata\n")
+        extra.push_str("metadata_done=1\n")
+        extra.push_str("metadata_size=${r.metadata_size}\n")
+        extra.push_str("metadata_got=${r.metadata_got}\n")
+        extra.push_str("pieces_total=0\n")
+        extra.push_str("sources_active=0\n")
+        extra.push_str("sources_connected=${r.peers_connected}\n")
+        extra.push_str("refused_requests=${r.refused_requests}\n")
+        extra.push_str("forbidden_attempts=${r.forbidden_attempts}\n")
+        extra.push_str("ignored_extended=${r.ignored_extended}\n")
+        extra.push_str("control_bytes_sent=${r.control_bytes}\n")
+        extra.push_str("file_payload_bytes_sent=0\n")
+        extra.push_str("listening_sockets=0\n")
+        extra.push_str("trackers_announced=${r.trackers_announced}\n")
+        extra.push_str("tracker_errors=${r.tracker_errors}\n")
+        let tr_ok = has(r.tracker_status.clone(), ": ok")
+        extra.push_str("tracker_ok=${b01(tr_ok)}\n")
+        extra.push_str("tracker_status=${one_line(r.tracker_status.clone())}\n")
+        extra.push_str("elapsed_ms=${r.elapsed_ms}\n")
+        let ev = std.bytes.Bytes.into_vec(move extra)
+        let body = std.bytes.Bytes.new()
+        body.push_str("state=2\nrunning=0\nerror=\n")
+        body.push_bytes(ev.view_of())
+        let body_v = std.bytes.Bytes.into_vec(move body)
+        let _ = write_private(status_path, body_v.view_of())
+        return 0u8
+    }
+    // metadata.fetch already wrote a progress status on most failures; make sure a
+    // terminal failure status exists for the UI.
+    let existing = read_text(status_path)
+    let want_state = "state=${r.state}\n"
+    if !has(existing.clone(), want_state) || r.state == 3 {
+        let extra = "phase=1\nrole=metadata\nmetadata_done=0\n"
+        if !has(existing.clone(), "tracker_status=") { write_simple_status(status_path, r.state, r.error.clone(), extra) }
+        else if r.state != 3 { write_simple_status(status_path, r.state, r.error.clone(), extra) }
+    }
+    1u8
+}
+
+priv fn read_piece_from_fds(t: bloodswarm.metainfo.Torrent, p: u64, fds: Vec<i32>, mut buf: Vec<u8>) -> bool needs { bloodswarm.native.NetSys } {
+    if t.has_v1 {
+        let start = p * t.piece_length
+        let end = start + buf.len()
+        for fi in 0..t.files.len() {
+            if fi >= fds.len() || fds[fi] < 0 { continue }
+            let f = t.files[fi]
+            let f_start = f.offset
+            let f_end = f.offset + f.length
+            let ov_start = if start > f_start { start } else { f_start }
+            let ov_end = if end < f_end { end } else { f_end }
+            if ov_end > ov_start {
+                let src = ov_start - start
+                let dst = ov_start - f_start
+                let n = ov_end - ov_start
+                if !bloodswarm.native.fs_pread_all(fds[fi], mut buf[src..src + n], dst) { return false }
+            }
+        }
+        return true
+    }
+    for fi in 0..t.files.len() {
+        let f = t.files[fi]
+        if f.is_pad || f.length == 0 { continue }
+        if p >= f.first_piece && p < f.first_piece + f.piece_count {
+            if fi >= fds.len() || fds[fi] < 0 { return false }
+            let off = (p - f.first_piece) * t.piece_length
+            return bloodswarm.native.fs_pread_all(fds[fi], mut buf[0..buf.len()], off)
+        }
+    }
+    false
+}
+
+priv fn v2_piece_len(t: bloodswarm.metainfo.Torrent, p: u64) -> u64 {
+    for fi in 0..t.files.len() {
+        let f = t.files[fi]
+        if f.is_pad || f.length == 0 { continue }
+        if p >= f.first_piece && p < f.first_piece + f.piece_count {
+            let off = (p - f.first_piece) * t.piece_length
+            if off >= f.length { return 0 }
+            let rem = f.length - off
+            return if rem < t.piece_length { rem } else { t.piece_length }
+        }
+    }
+    0
+}
+
+/// Local-only force recheck: reads existing final files, or the deterministic
+/// partial directory when final files are not present, and verifies every piece
+/// hash. Never writes, never contacts trackers or peers.
+priv fn run_recheck(req: Request, status_path: str) -> u8 needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Fs, std.sys.Env } {
+    let raw = bloodswarm.storage.read_bytes_limited(req.torrent_path.clone(), 32 * 1024 * 1024)
+    if raw.len() == 0 {
+        write_simple_status(status_path, 3, "torrent metadata is not available", "recheck=1\n")
+        return 1u8
+    }
+    let t = try { bloodswarm.metainfo.parse(move raw)? } catch { e => {
+        write_simple_status(status_path, 3, "torrent metadata error", "recheck=1\n")
+        return 1u8
+    } }
+    let nfiles = t.files.len()
+    let sel: Vec<bool> = Vec.filled(nfiles, false)
+    let mut_fi: u64 = 0
+    let mut_sel_count: u64 = 0
+    let mut_total: u64 = 0
+    for fi in 0..nfiles {
+        let f = t.files[fi]
+        if f.is_pad { continue }
+        let d = digit_byte(req.selected, mut_fi)
+        let p = digit_byte(req.priority, mut_fi)
+        mut_fi += 1
+        let want = if req.priority.len() > 0 { p > 0 } else if req.selected.len() > 0 { d > 0 } else { true }
+        if want { sel[fi] = true; mut_sel_count += 1 }
+    }
+    // Decide source base: final destination only when every selected file exists.
+    let mut_all_final = true
+    for fi in 0..nfiles {
+        if !sel[fi] || t.files[fi].is_pad { continue }
+        if !path_exists("${req.dest}/${t.files[fi].path}") { mut_all_final = false }
+    }
+    // Compute selected piece set and total bytes.
+    let pn = t.piece_count
+    let selected: Vec<bool> = Vec.filled(pn, false)
+    for p in 0..pn {
+        let plen = if t.has_v1 {
+            let start = p * t.piece_length
+            if start + t.piece_length <= t.total_length { t.piece_length } else if start >= t.total_length { 0u64 } else { t.total_length - start }
+        } else { v2_piece_len(t, p) }
+        if plen == 0 { continue }
+        let mut_need = false
+        if t.has_v1 {
+            let pstart = p * t.piece_length
+            let pend = pstart + plen
+            for fi in 0..nfiles {
+                if !sel[fi] { continue }
+                let f = t.files[fi]
+                if f.length > 0 && f.offset < pend && f.offset + f.length > pstart { mut_need = true; break }
+            }
+        } else {
+            for fi in 0..nfiles {
+                if !sel[fi] { continue }
+                let f = t.files[fi]
+                if !f.is_pad && f.length > 0 && p >= f.first_piece && p < f.first_piece + f.piece_count { mut_need = true; break }
+            }
+        }
+        if mut_need { selected[p] = true; mut_total += plen }
+    }
+    // Open read-only descriptors from final destination or deterministic partial dir.
+    let part_suffix = bloodswarm.metainfo.to_hex(if t.has_v1 { t.info_hash_v1[0..8] } else { t.info_hash_v2[0..8] })
+    let part_dir = "${req.dest}/.bloodswarm-partial-${part_suffix}"
+    let fds: Vec<i32> = Vec.filled(nfiles, -1i32)
+    for fi in 0..nfiles {
+        let f = t.files[fi]
+        if f.is_pad || !sel[fi] { continue }
+        let path = if mut_all_final { "${req.dest}/${f.path}" } else { "${part_dir}/${f.path}" }
+        let fd = bloodswarm.native.fs_open_ro(path)
+        fds[fi] = fd
+    }
+    let mut_verified: u64 = 0
+    let mut_bytes: u64 = 0
+    let mut_selected_pieces: u64 = 0
+    for p in 0..pn {
+        if !selected[p] { continue }
+        mut_selected_pieces += 1
+        let plen = if t.has_v1 {
+            let start = p * t.piece_length
+            if start + t.piece_length <= t.total_length { t.piece_length } else if start >= t.total_length { 0u64 } else { t.total_length - start }
+        } else { v2_piece_len(t, p) }
+        let buf = Vec.filled(plen, 0u8)
+        if read_piece_from_fds(t, p, fds.clone(), mut buf) && bloodswarm.metainfo.verify_piece(t, p, buf.view_of()) {
+            mut_verified += 1
+            mut_bytes += plen
+        }
+    }
+    for fi in 0..nfiles {
+        if fds[fi] >= 0 { bloodswarm.native.close_fd(fds[fi]) }
+    }
+    let all_ok = mut_verified == mut_selected_pieces && mut_selected_pieces > 0
+    let out = std.bytes.Bytes.new()
+    out.push_str("state=${if all_ok { 2u8 } else { 3u8 }}\n")
+    out.push_str("running=0\n")
+    out.push_str("recheck=1\n")
+    out.push_str("phase=2\n")
+    out.push_str("role=download\n")
+    out.push_str("pieces_total=${pn}\n")
+    out.push_str("pieces_selected=${mut_selected_pieces}\n")
+    out.push_str("pieces_verified=${mut_verified}\n")
+    out.push_str("total_download_bytes=${mut_total}\n")
+    out.push_str("verified_bytes=${mut_bytes}\n")
+    out.push_str("downloaded_bytes=0\n")
+    out.push_str("speed_bps=0\n")
+    out.push_str("peak_speed_bps=0\n")
+    out.push_str("avg_speed_bps=0\n")
+    out.push_str("elapsed_ms=0\n")
+    out.push_str("sources_active=0\n")
+    out.push_str("sources_connected=0\n")
+    out.push_str("refused_requests=0\n")
+    out.push_str("file_payload_bytes_sent=0\n")
+    out.push_str("completed_reported=0\n")
+    out.push_str("integrity_ok=${b01(all_ok)}\n")
+    let err_txt = if all_ok { "" } else { "recheck found missing or corrupt pieces" }
+    out.push_str("error=${err_txt}\n")
+    out.push_str("piece_map=\n")
+    let v = std.bytes.Bytes.into_vec(move out)
+    let _ = write_private(status_path, v.view_of())
+    if all_ok { 0u8 } else { 1u8 }
+}
+
+/// Entry point for `bloodswarm --bloodswarm-worker <job_dir>`.
+pub fn run_job(dir: str) -> u8 needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
+    let req_path = "${dir}/request.txt"
+    let status_path = "${dir}/status.txt"
+    let cancel_path = "${dir}/cancel"
+    let done_path = "${dir}/worker_done"
+    let _ = bloodswarm.native.unlink_path(done_path.clone())
+    let _ = bloodswarm.native.unlink_path(status_path.clone())
+    let txt = read_text(req_path)
+    let req = parse_request(txt)
+    let m_args = MonitorArgs { dir: dir.clone(), done_path: done_path.clone() }
+    let spawned = std.sys.Thread.spawn(move m_args, { move a => monitor_parent(a) })
+    let monitor: Option<std.sys.Thread<()>> = match move spawned {
+        .Ok(h) => std.Option.Some(h),
+        .Err(_) => std.Option.None,
+    }
+    let mut_code: u8 = 1u8
+    if req.mode == "metadata" {
+        mut_code = run_metadata(req, dir.clone(), status_path.clone(), cancel_path.clone())
+    } else if req.mode == "recheck" {
+        mut_code = run_recheck(req, status_path.clone())
+    } else {
+        let mode = req.mode.clone()
+        if mode == "download" {
+            let raw = bloodswarm.storage.read_bytes_limited(req.torrent_path.clone(), 32 * 1024 * 1024)
+            if raw.len() == 0 {
+                write_simple_status(status_path, 3, "torrent metadata is not available in private state", "phase=2\n")
+            } else {
+                let parsed = try { bloodswarm.metainfo.parse(move raw)? } catch { e => {
+                    write_simple_status(status_path, 3, "torrent metadata error: ${bloodswarm.metainfo.MetaError.text(e)}", "phase=2\n")
+                    let _ = 0u8
+                    // Fall through with no torrent by returning early after monitor cleanup.
+                    let done_b = std.bytes.of_str("1")
+                    let _ = write_private(done_path.clone(), done_b.view_of())
+                    match move monitor {
+                        .Some(h) => { let _ = std.sys.Thread.join(move h) }
+                        .None => {}
+                    }
+                    return 1u8
+                } }
+                let nfiles = parsed.files.len()
+                let selected: Vec<bool> = Vec.filled(nfiles, false)
+                let priority: Vec<u8> = Vec.filled(nfiles, 0u8)
+                let mut_fi: u64 = 0
+                for fi in 0..nfiles {
+                    if parsed.files[fi].is_pad { continue }
+                    let d = digit_byte(req.selected, mut_fi)
+                    let p = digit_byte(req.priority, mut_fi)
+                    mut_fi += 1
+                    if req.priority.len() > 0 {
+                        if p > 0 { selected[fi] = true; priority[fi] = p }
+                    } else if req.selected.len() > 0 {
+                        if d > 0 { selected[fi] = true; priority[fi] = 2 }
+                    } else {
+                        selected[fi] = true
+                        priority[fi] = 2
+                    }
+                }
+                let extra: Vec<bloodswarm.tracker.PeerAddr> = []
+                let test_ok = req.test_mode && test_policy_allowed()
+                let pol = bloodswarm.engine.Policy { test_mode: test_ok, device: req.device.clone(), local_ip: req.local_ip.clone(), allow_http: req.allow_http && test_ok, allow_private: req.allow_private && test_ok }
+                let cfg = bloodswarm.engine.Config {
+                    torrent: parsed, destination: req.dest.clone(),
+                    selected, file_priority: priority, policy: pol,
+                    extra_peers: extra, trackers: req.trackers.clone(),
+                    max_peers: req.max_peers, max_duration_ms: 0,
+                    inactivity_timeout_ms: req.inactivity_ms,
+                    progress_path: status_path.clone(), cancel_path: cancel_path.clone(),
+                }
+                let rep = bloodswarm.engine.download(cfg)
+                let existing = read_text(status_path)
+                let want_st = "state=${rep.state}\n"
+                if existing.len() == 0 || !has(existing.clone(), want_st) {
+                    let extra_txt = "phase=2\nrole=download\npieces_total=${rep.pieces_total}\npieces_selected=${rep.pieces_selected}\npieces_verified=${rep.pieces_verified}\ntotal_download_bytes=${rep.total_download_bytes}\nverified_bytes=${rep.verified_bytes}\ndownloaded_bytes=${rep.downloaded_bytes}\nspeed_bps=0\npeak_speed_bps=${rep.peak_speed_bps}\navg_speed_bps=${rep.avg_speed_bps}\nelapsed_ms=${rep.elapsed_ms}\nsources_active=0\nsources_connected=${rep.peers_connected}\nrefused_requests=${rep.refused_requests}\nforbidden_attempts=${rep.forbidden_attempts}\nfile_payload_bytes_sent=${rep.payload_sent_bytes}\ncontrol_bytes_sent=${rep.control_bytes_sent}\nlistening_sockets=${rep.listening_sockets}\ncompleted_reported=${b01(rep.completed_event_reported)}\ntracker_status=${one_line(rep.tracker_status.clone())}\nintegrity_ok=${b01(rep.ok)}\npiece_map=\n"
+                    write_simple_status(status_path, rep.state, rep.error.clone(), extra_txt)
+                }
+                if rep.state == 2 { mut_code = 0u8 } else { mut_code = 1u8 }
+            }
+        }
+    }
+    let done_b = std.bytes.of_str("1")
+    let _ = write_private(done_path.clone(), done_b.view_of())
+    match move monitor {
+        .Some(h) => { let _ = std.sys.Thread.join(move h) }
+        .None => {}
+    }
+    mut_code
+}

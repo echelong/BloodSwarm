@@ -1,0 +1,169 @@
+{
+  "benchmark": "BloodSwarm worker engine vs libtorrent reference client",
+  "fixture": {
+    "size": 16777216,
+    "piece_length": 262144,
+    "pieces": 64,
+    "files": 1
+  },
+  "network": "isolated user+net namespace; client TUN tun0 + alt0, server dummy0; same seeder, tracker, throttle",
+  "runs": [
+    {
+      "label": "throttled_4MBps",
+      "client": "BloodSwarm 0.3.0-alpha.1 engine (worker mode)",
+      "throttle_bps": 4000000,
+      "exit_code": 0,
+      "status": {
+        "state": "2",
+        "elapsed_ms": "5539",
+        "downloaded_bytes": "16777216",
+        "verified_bytes": "16777216",
+        "total_download_bytes": "16777216",
+        "avg_speed_bps": "3028925",
+        "peak_speed_bps": "10037628",
+        "sources_connected": "1",
+        "completed_reported": "1",
+        "file_payload_bytes_sent": "0",
+        "control_bytes_sent": "17486",
+        "tracker_status": "http://10.99.0.3:36011/announce: ok (interval 60s; peers 1)"
+      },
+      "process": {
+        "wall_s": 6.0,
+        "user_s": 0.24,
+        "sys_s": 0.11,
+        "max_rss_kb": 14432
+      },
+      "sha256_ok": true,
+      "stderr": "",
+      "seeder_before": {
+        "total_upload": 0,
+        "payload_upload": 0,
+        "num_peers": 0
+      },
+      "seeder_after": {
+        "total_upload": 16790619,
+        "payload_upload": 16777216,
+        "num_peers": 0
+      }
+    },
+    {
+      "label": "throttled_4MBps",
+      "client": "libtorrent 2.1.3.0",
+      "throttle_bps": 4000000,
+      "exit_code": 0,
+      "report": {
+        "client": "libtorrent 2.1.3.0",
+        "ok": true,
+        "elapsed_ms": 4962,
+        "downloaded_bytes": 16777216,
+        "total_bytes": 16777216,
+        "avg_speed_bps": 3380969,
+        "payload_download": 16777216,
+        "payload_upload": 0,
+        "state": 5,
+        "err": "Success",
+        "num_peers": 0,
+        "is_seeding": true,
+        "tracker_requests": -1
+      },
+      "process": {
+        "wall_s": 5.1,
+        "user_s": 0.11,
+        "sys_s": 0.12,
+        "max_rss_kb": 28144
+      },
+      "sha256_ok": true,
+      "stderr": "",
+      "tracker_requests_so_far": 10,
+      "seeder_before": {
+        "total_upload": 16790619,
+        "payload_upload": 16777216,
+        "num_peers": 0
+      },
+      "seeder_after": {
+        "total_upload": 33581492,
+        "payload_upload": 33554432,
+        "num_peers": 0
+      }
+    },
+    {
+      "label": "uncapped",
+      "client": "BloodSwarm 0.3.0-alpha.1 engine (worker mode)",
+      "throttle_bps": 0,
+      "exit_code": 0,
+      "status": {
+        "state": "2",
+        "elapsed_ms": "247",
+        "downloaded_bytes": "16777216",
+        "verified_bytes": "16777216",
+        "total_download_bytes": "16777216",
+        "avg_speed_bps": "67923951",
+        "peak_speed_bps": "67923951",
+        "sources_connected": "1",
+        "completed_reported": "1",
+        "file_payload_bytes_sent": "0",
+        "control_bytes_sent": "17486",
+        "tracker_status": "http://10.99.0.3:36011/announce: ok (interval 60s; peers 1)"
+      },
+      "process": {
+        "wall_s": 0.5,
+        "user_s": 0.13,
+        "sys_s": 0.04,
+        "max_rss_kb": 14512
+      },
+      "sha256_ok": true,
+      "stderr": "",
+      "seeder_before": {
+        "total_upload": 0,
+        "payload_upload": 0,
+        "num_peers": 0
+      },
+      "seeder_after": {
+        "total_upload": 16790619,
+        "payload_upload": 16777216,
+        "num_peers": 0
+      }
+    },
+    {
+      "label": "uncapped",
+      "client": "libtorrent 2.1.3.0",
+      "throttle_bps": 0,
+      "exit_code": 0,
+      "report": {
+        "client": "libtorrent 2.1.3.0",
+        "ok": true,
+        "elapsed_ms": 738,
+        "downloaded_bytes": 16777216,
+        "total_bytes": 16777216,
+        "avg_speed_bps": 22710161,
+        "payload_download": 16777216,
+        "payload_upload": 0,
+        "state": 5,
+        "err": "Success",
+        "num_peers": 0,
+        "is_seeding": true,
+        "tracker_requests": -1
+      },
+      "process": {
+        "wall_s": 0.87,
+        "user_s": 0.08,
+        "sys_s": 0.08,
+        "max_rss_kb": 28064
+      },
+      "sha256_ok": true,
+      "stderr": "",
+      "tracker_requests_so_far": 25,
+      "seeder_before": {
+        "total_upload": 16790619,
+        "payload_upload": 16777216,
+        "num_peers": 0
+      },
+      "seeder_after": {
+        "total_upload": 33581492,
+        "payload_upload": 33554432,
+        "num_peers": 0
+      }
+    }
+  ],
+  "ok": true
+}

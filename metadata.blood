@@ -1,0 +1,564 @@
+/// BEP 10 extension negotiation + BEP 9 ut_metadata retrieval (download-only).
+///
+/// Narrowly restricted control messages only:
+///   * outgoing: BEP 10 handshake (extended message id 0) and ut_metadata
+///     request (msg_type 0) using the peer's advertised extension id;
+///   * incoming: handshake, metadata data pieces (msg_type 1) and reject (2).
+/// Incoming ut_metadata requests from peers are counted as refused and never
+/// answered: BloodSwarm never serves torrent metadata. File payload messages are
+/// never sent here and there is no metadata-serve code path.
+namespace bloodswarm.metadata
+
+pub const META_PIECE_SIZE: u64 = 16384
+pub const MAX_METADATA_SIZE: u64 = 16 * 1024 * 1024
+
+pub struct Config {
+    pub magnet: bloodswarm.metainfo.Magnet = bloodswarm.metainfo.Magnet {}
+    pub device: str = ""
+    pub local_ip: str = ""
+    pub test_mode: bool = false
+    pub allow_http: bool = false
+    pub allow_private: bool = false
+    pub extra_peers: Vec<bloodswarm.tracker.PeerAddr> = []
+    pub trackers: Vec<str> = []
+    pub progress_path: str = ""
+    pub cancel_path: str = ""
+    pub max_peers: u64 = 16
+}
+
+pub struct Result {
+    pub ok: bool = false
+    pub state: u8 = 3
+    pub error: str = ""
+    pub torrent_bytes: Vec<u8> = []
+    pub metadata_size: u64 = 0
+    pub metadata_got: u64 = 0
+    pub peers_connected: u64 = 0
+    pub refused_requests: u64 = 0
+    pub ignored_extended: u64 = 0
+    pub forbidden_attempts: u64 = 0
+    pub control_bytes: u64 = 0
+    pub trackers_announced: u64 = 0
+    pub tracker_errors: u64 = 0
+    pub tracker_status: str = ""
+    pub elapsed_ms: u64 = 0
+}
+
+struct PeerMeta {
+    fd: i32 = -1
+    remote_id: u8 = 0
+    have_handshake: bool = false
+    meta_size: u64 = 0
+}
+
+priv fn b01(x: bool) -> str { if x { "1" } else { "0" } }
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    bloodswarm.native.now_ms()
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.lstat(path)?; true } catch { _ => false }
+}
+
+priv fn one_line(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '\n' || c == '\r' { out.push_byte(' ') } else if c >= 32 && c != 127 { out.push_byte(c) }
+    }
+    let v = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+priv fn mask_url(url: str) -> str {
+    let b = std.bytes.of_str(url)
+    for i in 0..b.len() {
+        if b[i] == '?' {
+            return "${std.text.from_utf8_lossy(b[0..i])}?…"
+        }
+    }
+    url.clone()
+}
+
+pub fn parse_peer_text(s: str) -> (bool, bloodswarm.tracker.PeerAddr) {
+    let p = bloodswarm.tracker.PeerAddr {}
+    let b = std.bytes.of_str(s)
+    let colon: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    for i in 0..b.len() {
+        if b[i] == ':' && colon == 0xFFFF_FFFF_FFFF_FFFF { colon = i }
+    }
+    if colon == 0xFFFF_FFFF_FFFF_FFFF || colon == 0 || colon >= b.len() - 1 { return (false, p) }
+    let host = std.text.from_utf8_lossy(b[0..colon])
+    let (ok, ip) = bloodswarm.tracker.parse_ipv4(host)
+    if !ok { return (false, p) }
+    let port: u64 = 0
+    for i in colon + 1..b.len() {
+        let c = b[i]
+        if c < '0' || c > '9' { return (false, p) }
+        port = port * 10 + (c - '0').to_u64()
+        if port > 65535 { return (false, p) }
+    }
+    if port == 0 { return (false, p) }
+    p.ip = ip
+    p.port = port.to_u16()
+    (true, p)
+}
+
+priv fn endpoint_allowed(ip: [u8; 4], test_mode: bool) -> bool {
+    if test_mode { return bloodswarm.tracker.is_private_or_local(ip) && ip[0] != 0 }
+    !bloodswarm.tracker.is_private_or_local(ip)
+}
+
+priv fn peer_id_random() -> [u8; 20] needs { bloodswarm.native.NetSys } {
+    let pid = [0u8; 20]
+    let prefix = std.bytes.of_str("-BS0300-")
+    for i in 0..8u64 { pid[i] = prefix[i] }
+    let rnd = [0u8; 6]
+    let _ = try { bloodswarm.native.fill_random(mut rnd[0..6])?; true } catch { _ => false }
+    let hex = bloodswarm.metainfo.to_hex(rnd[0..6])
+    let hb = std.bytes.of_str(hex)
+    for i in 0..12u64 { pid[8 + i] = hb[i] }
+    pid
+}
+
+priv fn write_progress(cfg: Config, state: u8, error: str, info_hash_hex: str, meta_size: u64, meta_got: u64, pieces_total: u64, pieces_got: u64, peers_connected: u64, refused: u64, forbidden: u64, ignored: u64, control_bytes: u64, tr_status: str, tr_ok: bool, tr_ann: u64, tr_err: u64, done_meta: bool, start_ms: u64) needs { std.sys.Fs, std.sys.Clock, bloodswarm.native.NetSys } {
+    if cfg.progress_path.len() == 0 { return }
+    let now = bloodswarm.native.now_ms()
+    let out = std.bytes.Bytes.new()
+    out.push_str("state=${state}\n")
+    out.push_str("running=${b01(state == 1u8)}\n")
+    out.push_str("phase=1\n")
+    out.push_str("role=metadata\n")
+    out.push_str("info_hash=${info_hash_hex}\n")
+    out.push_str("metadata_size=${meta_size}\n")
+    out.push_str("metadata_got=${meta_got}\n")
+    out.push_str("pieces_total=${pieces_total}\n")
+    out.push_str("pieces_selected=${pieces_total}\n")
+    out.push_str("pieces_verified=${pieces_got}\n")
+    out.push_str("sources_active=${if state == 1u8 { peers_connected } else { 0 }}\n")
+    out.push_str("sources_connected=${peers_connected}\n")
+    out.push_str("refused_requests=${refused}\n")
+    out.push_str("forbidden_attempts=${forbidden}\n")
+    out.push_str("ignored_extended=${ignored}\n")
+    out.push_str("control_bytes_sent=${control_bytes}\n")
+    out.push_str("file_payload_bytes_sent=0\n")
+    out.push_str("listening_sockets=0\n")
+    out.push_str("trackers_announced=${tr_ann}\n")
+    out.push_str("tracker_errors=${tr_err}\n")
+    out.push_str("tracker_ok=${b01(tr_ok)}\n")
+    out.push_str("tracker_status=${one_line(tr_status)}\n")
+    out.push_str("metadata_done=${b01(done_meta)}\n")
+    out.push_str("completed_reported=0\n")
+    out.push_str("protection_lost=0\n")
+    out.push_str("stalled=0\n")
+    out.push_str("resumable=0\n")
+    out.push_str("elapsed_ms=${if now > start_ms { now - start_ms } else { 0 }}\n")
+    out.push_str("error=${one_line(error)}\n")
+    out.push_str("piece_map=\n")
+    let v = std.bytes.Bytes.into_vec(move out)
+    let _ = try { std.sys.Fs.write_atomic(cfg.progress_path.clone(), v.view_of())?; true } catch { _ => false }
+}
+
+/// Fetch and verify the torrent info dictionary for a magnet URI.
+pub fn fetch(cfg: Config) -> Result needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let res = Result {}
+    let m = cfg.magnet
+    let start_ms = now_ms()
+    res.metadata_size = 0
+    if !m.has_v1 && !m.has_v2 {
+        res.error = "magnet has no v1 or v2 info hash"
+        write_progress(cfg, 3, res.error.clone(), "", 0, 0, 0, 0, 0, 0, 0, 0, 0, res.tracker_status.clone(), false, 0, 0, false, start_ms)
+        return res
+    }
+    // Same tunnel validation gate as the payload engine.
+    let (pol_ok, local_ip, pol_err) = bloodswarm.policy.validate_tunnel(cfg.device, cfg.local_ip)
+    if !pol_ok {
+        res.state = 0
+        res.error = pol_err
+        write_progress(cfg, 0, res.error.clone(), "", 0, 0, 0, 0, 0, 0, 0, 0, 0, "", false, 0, 0, false, start_ms)
+        return res
+    }
+    if cfg.test_mode && !cfg.allow_private {
+        res.state = 0
+        res.error = "test mode requires allow_private and stays on private endpoints"
+        write_progress(cfg, 0, res.error.clone(), "", 0, 0, 0, 0, 0, 0, 0, 0, 0, "", false, 0, 0, false, start_ms)
+        return res
+    }
+    let mut_info_hash = [0u8; 20]
+    if m.has_v1 {
+        mut_info_hash = m.info_hash_v1
+    } else {
+        for i in 0..20u64 { mut_info_hash[i] = m.info_hash_v2[i] }
+    }
+    let info_hash_hex = if m.has_v1 { bloodswarm.metainfo.to_hex(m.info_hash_v1[0..20]) } else { bloodswarm.metainfo.to_hex(m.info_hash_v2[0..20]) }
+    let peer_id = peer_id_random()
+    let tunnel_index = bloodswarm.native.interface_index(cfg.device)
+    let candidates: Vec<bloodswarm.tracker.PeerAddr> = []
+    let mut_tr_status = ""
+    let mut_tr_ok = false
+    let mut_tr_ann: u64 = 0
+    let mut_tr_err: u64 = 0
+
+    // Direct peer hints from the magnet and caller.
+    for i in 0..m.peers.len() {
+        let (okp, pa) = parse_peer_text(m.peers[i])
+        if okp && endpoint_allowed(pa.ip, cfg.test_mode) { candidates.push(pa) }
+    }
+    for i in 0..cfg.extra_peers.len() {
+        let pa = cfg.extra_peers[i]
+        if endpoint_allowed(pa.ip, cfg.test_mode) { candidates.push(pa) }
+    }
+
+    // Trackers: HTTPS required unless allow_http (test harness); UDP is never used.
+    let trackers: Vec<str> = if cfg.trackers.len() > 0 { cfg.trackers.clone() } else { m.trackers.clone() }
+    for ti in 0..trackers.len() {
+        if ti >= 32 { break }
+        if path_exists(cfg.cancel_path) {
+            res.state = 5
+            res.error = "metadata retrieval paused by user"
+            res.elapsed_ms = now_ms() - start_ms
+            write_progress(cfg, 5, res.error.clone(), info_hash_hex.clone(), res.metadata_size, res.metadata_got, 0, 0, res.peers_connected, res.refused_requests, res.forbidden_attempts, res.ignored_extended, res.control_bytes, mut_tr_status.clone(), mut_tr_ok, mut_tr_ann, mut_tr_err, false, start_ms)
+            return res
+        }
+        let url = trackers[ti]
+        let ub = std.bytes.of_str(url)
+        let is_udp = ub.len() >= 6 && ub[0] == 'u' && ub[1] == 'd' && ub[2] == 'p' && ub[3] == ':' && ub[4] == '/' && ub[5] == '/'
+        if is_udp {
+            mut_tr_err += 1
+            mut_tr_status = "${mask_url(url)}: failed (UDP trackers are unsupported and disabled)"
+            continue
+        }
+        let r = bloodswarm.tracker.announce(url.clone(), mut_info_hash, peer_id, 0, META_PIECE_SIZE, "started", cfg.allow_http, cfg.test_mode, cfg.device, local_ip)
+        if r.ok {
+            mut_tr_ann += 1
+            mut_tr_ok = true
+            mut_tr_status = "${mask_url(url)}: ok (peers ${r.peers.len()})"
+            for pi in 0..r.peers.len() {
+                if candidates.len() >= 96 { break }
+                if endpoint_allowed(r.peers[pi].ip, cfg.test_mode) { candidates.push(r.peers[pi].clone()) }
+            }
+        } else {
+            mut_tr_err += 1
+            mut_tr_ok = false
+            mut_tr_status = "${mask_url(url)}: failed (${one_line(r.error)})"
+        }
+        res.trackers_announced = mut_tr_ann
+        res.tracker_errors = mut_tr_err
+        res.tracker_status = mut_tr_status.clone()
+        write_progress(cfg, 1, "", info_hash_hex.clone(), res.metadata_size, res.metadata_got, 0, 0, res.peers_connected, res.refused_requests, res.forbidden_attempts, res.ignored_extended, res.control_bytes, mut_tr_status.clone(), mut_tr_ok, mut_tr_ann, mut_tr_err, false, start_ms)
+    }
+    res.tracker_status = mut_tr_status.clone()
+    if candidates.len() == 0 {
+        res.state = 3
+        res.error = if mut_tr_err > 0 { "tracker announce failed or returned no usable peers on the bound route" } else { "no usable peers for metadata retrieval" }
+        res.elapsed_ms = now_ms() - start_ms
+        write_progress(cfg, 3, res.error.clone(), info_hash_hex.clone(), 0, 0, 0, 0, 0, 0, 0, 0, 0, mut_tr_status.clone(), false, mut_tr_ann, mut_tr_err, false, start_ms)
+        return res
+    }
+
+    // Try peers sequentially with a bounded overall timeout.
+    let max_peers = if cfg.max_peers == 0 { 16 } else if cfg.max_peers > 32 { 32 } else { cfg.max_peers }
+    let tried = 0
+    let last_err = ""
+    for ci in 0..candidates.len() {
+        if tried >= max_peers { break }
+        if now_ms() - start_ms > 120_000 { break }
+        if path_exists(cfg.cancel_path) {
+            res.state = 5
+            res.error = "metadata retrieval paused by user"
+            res.elapsed_ms = now_ms() - start_ms
+            write_progress(cfg, 5, res.error.clone(), info_hash_hex.clone(), res.metadata_size, res.metadata_got, 0, 0, res.peers_connected, res.refused_requests, res.forbidden_attempts, res.ignored_extended, res.control_bytes, mut_tr_status.clone(), mut_tr_ok, mut_tr_ann, mut_tr_err, false, start_ms)
+            return res
+        }
+        // Revalidate tunnel before each peer attempt.
+        let (tok, terr) = bloodswarm.policy.revalidate_tunnel(cfg.device, local_ip, tunnel_index)
+        if !tok {
+            res.state = 6
+            res.error = "VPN protection lost: ${terr}; metadata networking stopped"
+            res.elapsed_ms = now_ms() - start_ms
+            write_progress(cfg, 6, res.error.clone(), info_hash_hex.clone(), res.metadata_size, res.metadata_got, 0, 0, res.peers_connected, res.refused_requests, res.forbidden_attempts, res.ignored_extended, res.control_bytes, mut_tr_status.clone(), mut_tr_ok, mut_tr_ann, mut_tr_err, false, start_ms)
+            return res
+        }
+        let addr = candidates[ci]
+        tried += 1
+        // Outgoing TCP only; metadata never listens or accepts connections.
+        let cfd = try { bloodswarm.native.tcp_socket()? } catch { _ => -1 }
+        if cfd < 0 { last_err = "socket failed"; continue }
+        if !bloodswarm.native.try_bind_device(cfd, cfg.device) {
+            bloodswarm.native.close_fd(cfd)
+            last_err = "SO_BINDTODEVICE failed; no fallback to the default route"
+            continue
+        }
+        let bound = try { bloodswarm.native.bind_addr(cfd, bloodswarm.native.sockaddr_v4(local_ip, 0))?; true } catch { _ => false }
+        if !bound {
+            bloodswarm.native.close_fd(cfd)
+            last_err = "local address bind failed"
+            continue
+        }
+        bloodswarm.native.set_tcp_syncnt(cfd, 3)
+        bloodswarm.native.set_nodelay(cfd)
+        let connected = try { bloodswarm.native.connect_addr(cfd, bloodswarm.native.sockaddr_v4(addr.ip, addr.port))?; true } catch { _ => false }
+        if !connected {
+            bloodswarm.native.close_fd(cfd)
+            last_err = "TCP connect failed"
+            continue
+        }
+        let mut_ws = bloodswarm.peer.WireStats {}
+        let hs_ok = try { bloodswarm.peer.send_handshake_ext_accounted(cfd, mut_info_hash, peer_id, mut mut_ws)?; true } catch { _ => false }
+        if !hs_ok {
+            bloodswarm.native.close_fd(cfd)
+            last_err = "handshake send failed"
+            continue
+        }
+        let hs = try { bloodswarm.peer.recv_handshake(cfd, 5000)? } catch { _ => { bloodswarm.native.close_fd(cfd); last_err = "handshake receive failed"; continue } }
+        let mut_same = true
+        for i in 0..20u64 { if hs.info_hash[i] != mut_info_hash[i] { mut_same = false } }
+        if !mut_same {
+            bloodswarm.native.close_fd(cfd)
+            last_err = "peer info hash mismatch"
+            continue
+        }
+        if (hs.reserved[5] & 0x10u8) == 0u8 {
+            bloodswarm.native.close_fd(cfd)
+            last_err = "peer does not support BEP 10 extension metadata"
+            continue
+        }
+        // Extension handshake: advertise our ut_metadata incoming id 1; never advertise
+        // upload or other extensions.
+        let hs_body = std.bytes.of_str("d1:md11:ut_metadatai1ee1:v10:BloodSwarme")
+        let ext_ok = try { bloodswarm.peer.send_ext_handshake_accounted(cfd, hs_body, mut mut_ws)?; true } catch { _ => false }
+        if !ext_ok {
+            bloodswarm.native.close_fd(cfd)
+            last_err = "extension handshake send failed"
+            continue
+        }
+        res.peers_connected += 1
+        let mut_pm = PeerMeta { fd: cfd }
+        let mut_got_pieces: Vec<bool> = []
+        let mut_meta_buf: Vec<u8> = []
+        let mut_meta_got: u64 = 0
+        let mut_last_request_ms: u64 = 0
+        let peer_start = now_ms()
+        let mut_peer_done = false
+        let mut_peer_err = ""
+        let mut_peer_ok_meta = false
+        while now_ms() - peer_start < 8000 {
+            if path_exists(cfg.cancel_path) {
+                bloodswarm.native.close_fd(mut_pm.fd)
+                res.state = 5
+                res.error = "metadata retrieval paused by user"
+                res.elapsed_ms = now_ms() - start_ms
+                res.control_bytes = mut_ws.control_bytes
+                res.forbidden_attempts = mut_ws.forbidden_attempts
+                write_progress(cfg, 5, res.error.clone(), info_hash_hex.clone(), res.metadata_size, res.metadata_got, 0, 0, res.peers_connected, res.refused_requests, res.forbidden_attempts, res.ignored_extended, res.control_bytes, mut_tr_status.clone(), mut_tr_ok, mut_tr_ann, mut_tr_err, false, start_ms)
+                return res
+            }
+            let (tok2, terr2) = bloodswarm.policy.revalidate_tunnel(cfg.device, local_ip, tunnel_index)
+            if !tok2 {
+                bloodswarm.native.close_fd(mut_pm.fd)
+                res.state = 6
+                res.error = "VPN protection lost: ${terr2}; metadata networking stopped"
+                res.elapsed_ms = now_ms() - start_ms
+                res.control_bytes = mut_ws.control_bytes
+                res.forbidden_attempts = mut_ws.forbidden_attempts
+                write_progress(cfg, 6, res.error.clone(), info_hash_hex.clone(), res.metadata_size, res.metadata_got, 0, 0, res.peers_connected, res.refused_requests, res.forbidden_attempts, res.ignored_extended, res.control_bytes, mut_tr_status.clone(), mut_tr_ok, mut_tr_ann, mut_tr_err, false, start_ms)
+                return res
+            }
+            if mut_pm.have_handshake && mut_pm.meta_size > 0 && mut_pm.meta_size <= MAX_METADATA_SIZE {
+                let pcount = (mut_pm.meta_size + META_PIECE_SIZE - 1) / META_PIECE_SIZE
+                while mut_got_pieces.len() < pcount { mut_got_pieces.push(false) }
+                if mut_meta_buf.len() == 0 { mut_meta_buf = Vec.filled(mut_pm.meta_size, 0u8) }
+                let nowr = now_ms()
+                if nowr - mut_last_request_ms >= 500 {
+                    mut_last_request_ms = nowr
+                    let mut_sent: u64 = 0
+                    for pi in 0..pcount {
+                        if !mut_got_pieces[pi] && mut_sent < 8 {
+                            let okreq = try { bloodswarm.peer.send_metadata_request_accounted(mut_pm.fd, mut_pm.remote_id, pi, mut mut_ws)?; true } catch { _ => false }
+                            if !okreq { mut_peer_err = "metadata request send failed"; mut_peer_done = true; break }
+                            mut_sent += 1
+                        } else if !mut_got_pieces[pi] && mut_sent >= 8 {
+                            break
+                        }
+                    }
+                    if mut_peer_done { break }
+                }
+            }
+            let msg = try { bloodswarm.peer.recv_msg(mut_pm.fd, 120)? } catch {
+                e => {
+                    match e {
+                        bloodswarm.peer.PeerErr.Timeout => { continue }
+                        _ => { mut_peer_err = "peer closed or I/O error"; mut_peer_done = true; break }
+                    }
+                }
+            }
+            if mut_peer_done { break }
+            if msg.id < 0 { continue }
+            if msg.id == bloodswarm.peer.MSG_REQUEST {
+                // Never serve file payload or metadata; incoming file request counted.
+                res.refused_requests += 1
+                continue
+            }
+            if msg.id == bloodswarm.peer.MSG_PIECE || msg.id == bloodswarm.peer.MSG_HAVE || msg.id == bloodswarm.peer.MSG_BITFIELD {
+                // Unsolicited upload-side frames are counted and ignored, never answered.
+                res.ignored_extended += 1
+                continue
+            }
+            if msg.id != bloodswarm.peer.MSG_EXTENDED {
+                continue
+            }
+            let payload = msg.payload
+            if payload.len() == 0 {
+                res.ignored_extended += 1
+                continue
+            }
+            let ext_id = payload[0]
+            let body: Vec<u8> = []
+            for i in 1..payload.len() { body.push(payload[i]) }
+            if ext_id == 0u8 {
+                // Extension handshake from peer.
+                let doc = try { bloodswarm.bencode.parse(move body)? } catch { _ => { res.ignored_extended += 1; continue } }
+                let root = doc.root
+                let m_idx = match bloodswarm.bencode.Doc.get(doc, root, "m") {
+                    .Some(x) => x,
+                    .None => { res.ignored_extended += 1; continue }
+                }
+                if !(doc.nodes[m_idx].kind is bloodswarm.bencode.Kind.Dict) { res.ignored_extended += 1; continue }
+                let um_idx = match bloodswarm.bencode.Doc.get(doc, m_idx, "ut_metadata") {
+                    .Some(x) => x,
+                    .None => { mut_peer_err = "peer does not offer ut_metadata"; mut_peer_done = true; break }
+                }
+                if !(doc.nodes[um_idx].kind is bloodswarm.bencode.Kind.Int) { mut_peer_err = "invalid ut_metadata id"; mut_peer_done = true; break }
+                let rid = doc.int(um_idx)
+                if rid <= 0 || rid > 255 { mut_peer_err = "invalid ut_metadata id"; mut_peer_done = true; break }
+                mut_pm.remote_id = rid.to_u8()
+                let ms_idx = match bloodswarm.bencode.Doc.get(doc, root, "metadata_size") {
+                    .Some(x) => x,
+                    .None => { mut_peer_err = "peer handshake lacks metadata_size"; mut_peer_done = true; break }
+                }
+                if !(doc.nodes[ms_idx].kind is bloodswarm.bencode.Kind.Int) { mut_peer_err = "invalid metadata_size"; mut_peer_done = true; break }
+                let msz = doc.int(ms_idx)
+                if msz <= 0 || msz.to_u64() > MAX_METADATA_SIZE { mut_peer_err = "metadata_size out of range"; mut_peer_done = true; break }
+                mut_pm.meta_size = msz.to_u64()
+                mut_pm.have_handshake = true
+                res.metadata_size = mut_pm.meta_size
+                mut_last_request_ms = 0
+                write_progress(cfg, 1, "", info_hash_hex.clone(), res.metadata_size, res.metadata_got, (mut_pm.meta_size + META_PIECE_SIZE - 1) / META_PIECE_SIZE, 0, res.peers_connected, res.refused_requests, res.forbidden_attempts, res.ignored_extended, mut_ws.control_bytes, mut_tr_status.clone(), mut_tr_ok, mut_tr_ann, mut_tr_err, false, start_ms)
+            } else if ext_id == 1u8 {
+                // ut_metadata message addressed to our advertised id 1. Data messages
+                // have a bencoded header followed by raw metadata piece bytes.
+                let parsed_pref = try { bloodswarm.bencode.parse_prefix(move body)? } catch { _ => { res.ignored_extended += 1; continue } }
+                let doc = parsed_pref.0
+                let hdr_end = parsed_pref.1
+                let trailing: Vec<u8> = []
+                if hdr_end < doc.data.len() {
+                    for k in hdr_end..doc.data.len() { trailing.push(doc.data[k]) }
+                }
+                let root = doc.root
+                let mt_idx = match bloodswarm.bencode.Doc.get(doc, root, "msg_type") {
+                    .Some(x) => x,
+                    .None => { res.ignored_extended += 1; continue }
+                }
+                if !(doc.nodes[mt_idx].kind is bloodswarm.bencode.Kind.Int) { res.ignored_extended += 1; continue }
+                let mt = doc.int(mt_idx)
+                if mt == 0 {
+                    // Peer asked US for metadata. Never serve it; count and ignore.
+                    res.refused_requests += 1
+                    continue
+                } else if mt == 2 {
+                    mut_peer_err = "peer rejected metadata request"
+                    mut_peer_done = true
+                    break
+                } else if mt != 1 {
+                    res.ignored_extended += 1
+                    continue
+                }
+                if !mut_pm.have_handshake || mut_pm.meta_size == 0 {
+                    res.ignored_extended += 1
+                    continue
+                }
+                let pc_idx = match bloodswarm.bencode.Doc.get(doc, root, "piece") {
+                    .Some(x) => x,
+                    .None => { res.ignored_extended += 1; continue }
+                }
+                if !(doc.nodes[pc_idx].kind is bloodswarm.bencode.Kind.Int) { res.ignored_extended += 1; continue }
+                let pci = doc.int(pc_idx)
+                let pcount = (mut_pm.meta_size + META_PIECE_SIZE - 1) / META_PIECE_SIZE
+                if pci < 0 || pci.to_u64() >= pcount { res.ignored_extended += 1; continue }
+                let piece = pci.to_u64()
+                let want_len = if piece * META_PIECE_SIZE + META_PIECE_SIZE <= mut_pm.meta_size { META_PIECE_SIZE } else { mut_pm.meta_size - piece * META_PIECE_SIZE }
+                if trailing.len() != want_len { res.ignored_extended += 1; continue }
+                while mut_got_pieces.len() < pcount { mut_got_pieces.push(false) }
+                if mut_meta_buf.len() == 0 { mut_meta_buf = Vec.filled(mut_pm.meta_size, 0u8) }
+                if !mut_got_pieces[piece] {
+                    let off = piece * META_PIECE_SIZE
+                    for k in 0..want_len { mut_meta_buf[off + k] = trailing[k] }
+                    mut_got_pieces[piece] = true
+                    mut_meta_got += want_len
+                    res.metadata_got = mut_meta_got
+                }
+                let mut_all_got = true
+                for pi in 0..mut_got_pieces.len() { if !mut_got_pieces[pi] { mut_all_got = false } }
+                if mut_all_got && mut_meta_buf.len() == mut_pm.meta_size {
+                    // Verify the complete info dictionary against the magnet hashes.
+                    if !bloodswarm.metainfo.verify_metadata_hashes(mut_meta_buf.view_of(), m.has_v1, m.info_hash_v1, m.has_v2, m.info_hash_v2) {
+                        mut_peer_err = "metadata hash verification failed"
+                        mut_peer_done = true
+                        break
+                    }
+                    let trackers_for_wrap: Vec<str> = if cfg.trackers.len() > 0 { cfg.trackers.clone() } else { m.trackers.clone() }
+                    let wrapped = try {
+                        let infocopy: Vec<u8> = []
+                        for k in 0..mut_meta_buf.len() { infocopy.push(mut_meta_buf[k]) }
+                        bloodswarm.metainfo.wrap_metadata(infocopy.view_of(), trackers_for_wrap)?
+                    } catch { _ => { mut_peer_err = "could not wrap metadata dictionary"; mut_peer_done = true; break } }
+                    // Parse the resulting torrent to validate structure and piece hashes.
+                    let parse_res = try { bloodswarm.metainfo.parse(move wrapped.clone())?; true } catch { e => { mut_peer_err = "torrent metadata rejected: ${bloodswarm.metainfo.MetaError.text(e)}"; false } }
+                    if !parse_res {
+                        // Hybrid/pure-v2 metadata fetched via BEP 9 lacks top-level piece layers.
+                        mut_peer_err = if m.has_v2 && m.has_v1 { "hybrid magnet metadata lacks piece layers; use the .torrent file for hybrid validation" } else if m.has_v2 { "v2-only magnet metadata lacks piece layers; use the .torrent file" } else { mut_peer_err }
+                        mut_peer_done = true
+                        break
+                    }
+                    res.torrent_bytes = wrapped
+                    res.ok = true
+                    res.state = 2
+                    res.metadata_size = mut_pm.meta_size
+                    res.metadata_got = mut_meta_got
+                    res.control_bytes = mut_ws.control_bytes
+                    res.forbidden_attempts = mut_ws.forbidden_attempts
+                    res.elapsed_ms = now_ms() - start_ms
+                    res.tracker_status = mut_tr_status.clone()
+                    res.trackers_announced = mut_tr_ann
+                    res.tracker_errors = mut_tr_err
+                    mut_peer_ok_meta = true
+                    mut_peer_done = true
+                    break
+                }
+                write_progress(cfg, 1, "", info_hash_hex.clone(), res.metadata_size, res.metadata_got, pcount, mut_got_pieces.len(), res.peers_connected, res.refused_requests, res.forbidden_attempts, res.ignored_extended, mut_ws.control_bytes, mut_tr_status.clone(), mut_tr_ok, mut_tr_ann, mut_tr_err, false, start_ms)
+            } else {
+                // Unsupported extension message id: counted, never answered.
+                res.ignored_extended += 1
+            }
+        }
+        bloodswarm.native.close_fd(mut_pm.fd)
+        res.control_bytes = mut_ws.control_bytes
+        res.forbidden_attempts = mut_ws.forbidden_attempts
+        res.metadata_size = mut_pm.meta_size
+        res.metadata_got = mut_meta_got
+        if mut_peer_ok_meta { return res }
+        if mut_peer_err.len() > 0 { last_err = mut_peer_err.clone() }
+        res.elapsed_ms = now_ms() - start_ms
+        write_progress(cfg, 1, "", info_hash_hex.clone(), res.metadata_size, res.metadata_got, 0, 0, res.peers_connected - 1, res.refused_requests, res.forbidden_attempts, res.ignored_extended, res.control_bytes, mut_tr_status.clone(), mut_tr_ok, mut_tr_ann, mut_tr_err, false, start_ms)
+    }
+    res.state = 3
+    res.error = if last_err.len() > 0 { last_err.clone() } else { "metadata retrieval failed on every peer" }
+    res.elapsed_ms = now_ms() - start_ms
+    res.tracker_status = mut_tr_status.clone()
+    res.trackers_announced = mut_tr_ann
+    res.tracker_errors = mut_tr_err
+    write_progress(cfg, 3, res.error.clone(), info_hash_hex.clone(), res.metadata_size, res.metadata_got, 0, 0, 0, res.refused_requests, res.forbidden_attempts, res.ignored_extended, res.control_bytes, mut_tr_status.clone(), mut_tr_ok, mut_tr_ann, mut_tr_err, false, start_ms)
+    res
+}

@@ -4,98 +4,104 @@
 
 BloodSwarm is an original, local-first KDE BitTorrent desktop client written in Blood 0.0.25. It is designed around an explicit network policy: the app starts offline, internet download requires a user-selected, already-configured VPN tunnel interface, and the engine has no file-upload or seeding path. It is not affiliated with BiglyBT or any other BitTorrent client.
 
-> **Status: alpha prerelease (`v0.2.0-alpha.1`).** This build is a strictly download-only client. The download engine was independently verified against libtorrent 2.1.3 in an isolated network namespace with a protocol-aware proxy and packet capture (`74/74` checks). Internet transfer in the desktop UI was not live-tested over a real VPN tunnel on the development host; see [Independent verification](#independent-verification) and [Current limitations](#current-limitations).
+> **Status: alpha prerelease (`v0.3.0-alpha.1`).** Strictly download-only client with an asynchronous background worker, live UI progress, pause/resume/restart/recheck, queue/concurrency, selective files and priorities, magnet metadata (BEP 9/10) and pure v2/hybrid downloads. The engine was independently verified against libtorrent 2.1.3 in an isolated network namespace (`193/193` checks), benchmarked on a controlled swarm, and exercised in a >5 minute endurance run. A real commercial VPN tunnel, real OS suspend/wake and public swarms were not available on the development host; see [Current limitations](#current-limitations-and-unverified-items).
 
-![BloodSwarm after a Local test, showing the permanent DOWNLOAD ONLY indicator, measured download statistics and verified piece map](docs/screenshot-local-test.png)
+![BloodSwarm after a Local test, showing the permanent DOWNLOAD ONLY indicator and measured download statistics](docs/screenshot-local-test.png)
 
-*Actual headless render of the installed build after **Run local test** using freshly generated synthetic data (100,000 bytes, 7 pieces, v1). The permanent indicator shows measured values and the transfer is marked Completed; no upload graph, upload column or sharing ratio exists.*
+*Real KDE window capture of **Run local test** using freshly generated synthetic data (100,000 bytes, 7 pieces, v1). The permanent indicator shows measured values; no upload graph, upload column or sharing ratio exists.*
 
-![BloodSwarm Pieces (Pulse) view](docs/screenshot-pulse.png)
+![BloodSwarm live background worker transfer over validated tun0](docs/screenshot-live-running.png)
+
+*Real KDE window capture from the UI + production worker integration test: live worker transfer over a validated genuine `tun0` with HTTPS tracker, measured speed/peak/average, live progress graph and zero payload sent.*
+
+![BloodSwarm completed transfer with verified files and zero upload](docs/screenshot-live-completed.png)
+
+*Real KDE window capture after Pause/Resume and completion: 19/19 pieces verified, 600,000 bytes, SHA-256 matched, tracker completion reported with `uploaded=0`, payload sent 0 B.*
 
 ## Download-only guarantee
 
 - **No upload code path.** The production engine only sends `INTERESTED`, `NOT_INTERESTED`, `REQUEST` and `CANCEL`. `peer.blood` exports an allow-listed sender (`send_download_msg`) that returns `UploadForbidden` for `PIECE`, `HAVE`, `BITFIELD`, `EXTENDED`, `CHOKE` and `UNCHOKE`. The old generic sender is not used by the engine.
-- **Never seeds, during or after.** The engine never listens or accepts incoming connections. When a peer sends `REQUEST`, the engine counts it as refused and ignores it, even for pieces already downloaded. Handshake reserved bits are zero, so no extension protocol is offered.
-- **No switches.** Settings, CLI arguments, session state and saved files contain no upload, seeding, sharing-ratio or upload-bandwidth option. Old settings keys are ignored on load. The download engine has no upload limit because it has no uploader.
+- **Never seeds, during or after.** The engine never listens for or accepts incoming peer connections. Incoming `REQUEST` is counted and ignored, even for pieces already downloaded. Handshake reserved bits are zero.
+- **No switches.** Settings, CLI arguments, session state and saved files contain no upload, seeding, sharing-ratio or upload-bandwidth option. Old settings keys are ignored on load.
 - **Honest tracker reports.** Tracker announces always send `uploaded=0` and `port=0`; the completion announce sends `event=completed` with `uploaded=0`.
-- **Automatic completion.** After all selected pieces verify, staged files are flushed (`fsync`) and renamed into place, peers get `NOT_INTERESTED` and are closed, network activity stops, the job becomes **Completed**, and the tracker completion announce is sent. Nothing serves on restart.
-- **No listener.** There is no incoming peer listener, no DHT, PEX, LAN discovery, UPnP, NAT-PMP, web seed or magnet metadata fetch.
-- **Privacy preserved.** HTTPS trackers are required in production. Sockets bind to the chosen tunnel interface (`SO_BINDTODEVICE`) and local address before use; the default-route interface and loopback are refused before DNS or sockets. DNS uses a bound UDP socket to the configured resolver. The HTTP tracker and private-address test policy exists only in the isolated verification harness and cannot be enabled from the UI or saved settings.
+- **Narrow metadata path.** Magnet BEP 9/10 retrieval sends only the BEP 10 handshake and `ut_metadata` requests for verified metadata. BloodSwarm never serves metadata, never answers `ut_metadata` data requests, and ignores unsupported extension messages.
+- **No listener or discovery.** No DHT, PEX, LSD, UPnP, NAT-PMP, web seed or incoming peer listener exists in this build. Discovery preferences (DHT/PEX/LSD/UPnP) are stored separately, default OFF, and are clearly marked unavailable on the Privacy page; no discovery traffic occurs in either state. Private torrents (BEP 27) keep public discovery forbidden.
+- **Tunnel policy.** Production requires a selected non-loopback, non-default-route IPv4 tunnel (`tun`/`tap`/`wireguard`/`ppp`). Ordinary Ethernet/Wi-Fi/bridge/veth/dummy/loopback interfaces are refused before DNS or sockets. Sockets bind to the selected interface (`SO_BINDTODEVICE`) and local address; DNS uses a bound UDP socket to the configured resolver. Production requires HTTPS trackers. HTTP/private-address test policy exists only in the isolated verification harness and cannot be enabled from the UI or saved settings.
+- **Runtime protection.** During a transfer the engine revalidates tunnel identity, link state, IPv4 address, full default/def1 route and bind every second. Interface removal/replacement, route loss or link-down stops networking immediately, reports protection loss, closes peer sockets and keeps verified pieces for explicit resume.
 - **Zero uploads is not anonymity.** Peers and trackers can still see the address you connect from. A VPN changes that address; it cannot guarantee anonymity or make a download untraceable.
 
 ## Independent verification
 
-`tests/independent/run_verified_download.sh` runs `tests/independent/verify.py` inside a fresh `unshare -rn` network namespace with one `dummy0` interface and no default route. An unmodified **libtorrent 2.1.3** client acts as the reference seeder on `10.99.0.2:6881`; a Python HTTP tracker runs on `10.99.0.3`; a protocol-aware TCP proxy on `10.99.0.4` records every peer-wire message in both directions and injects a `REQUEST` for piece 0; `tcpdump` captures all traffic on `any` (local traffic traverses loopback) and a pcap parser audits flows. libtorrent is a test dependency only and is not linked into BloodSwarm.
+`tests/independent/run_verified_download.sh` runs `tests/independent/verify.py` inside a fresh `unshare -rn` namespace with a genuine client TUN (`tun0`), an alternative route monitor (`alt0`), a server-side `dummy0`, and no host network. An unmodified **libtorrent 2.1.3** client is the reference seeder; a Python HTTP/HTTPS tracker (test CA for TLS), a protocol-aware TCP proxy, bound DNS server and `tcpdump` pcap parser observe every flow. libtorrent is a test dependency only.
 
-Observed on the development machine (`/tmp/bs-indep-3`): **74 checks, 74 passed, 0 failed.** Fixture: 3 files in 2 directories (`alpha.bin` 1,245,000 B, `nested/beta.bin` 2,100,000 B, `gamma.bin` 640,000 B; total 3,985,000 B, 122 pieces of 32 KiB, v1).
+Observed on the development machine (`/tmp/bs-ev8` and final rerun): **193 checks, 193 passed, 0 failed.** The suite covers complete and selective downloads, metadata/magnet, pure v2 and hybrid v2, tracker tier failover, HTTPS with bound DNS, DNS/AAAA fail-closed cases, restart overwrite refusal, crash resume with recheck, stalled-network resume, tunnel down/replacement/def1 loss/route change, alternative-route and IPv6 leak monitors, worker download/recheck, and the policy matrix (dummy/ethernet/bridge/veth/loopback/wg0).
 
-| Scenario | Result |
-|---|---|
-| Complete download | 122/122 pieces verified, 3,985,000 bytes written, all three SHA-256 values match. 1 peer source, 350 ms, peak/average 11,385,714 B/s. `payload_sent_bytes=0`, `piece_msgs_sent=0`, `refused_requests=1`, `listening_sockets=0`. |
-| Proxy observation (client to seeder) | Only `INTERESTED` (1), `REQUEST` (244) and `NOT_INTERESTED` (1). Forbidden message IDs: 0. `PIECE` payload bytes from BloodSwarm: 0. Payload bytes outside request/cancel control fields: 0. Injected `REQUEST` for piece 0 was refused. |
-| Seeder observation | libtorrent `total_payload_upload` increased by 3,985,000 bytes (server sending to client). The seeder received 0 file bytes. |
-| Tracker announces | `started`: `uploaded=0 downloaded=0 left=3985000 port=0`; `completed`: `uploaded=0 downloaded=3985000 left=0 port=0`. |
-| Selective download (files 0 and 2) | 58/58 selected pieces verified; `alpha.bin` and `gamma.bin` match SHA-256; `beta.bin` absent; report `selective=true`. |
-| Restart behavior | Second run against the same destination refused to overwrite before contacting a peer (`destination file already exists: alpha.bin`). 0 peer connections, 0 pieces sent, files unchanged. No listener exists to serve them. |
-| Kill-switch gates | Default-route interface refused (`selected interface carries the default route; kill-switch refuses it`); no interface refused (`no bound interface selected; download blocked`); loopback refused (`loopback is not a VPN tunnel`); bind failure blocked before tracker contact. Tracker and peer received no traffic in blocked modes. |
-| Packet capture | Packets captured on `any`; inbound SYN to BloodSwarm: 0; UDP/DNS packets from BloodSwarm in isolated test: 0; client-to-server payload bytes match the proxy count. |
+Key results:
 
-The same tests are wired into GitHub Actions (`blood-tests` plus `independent-download-only`). See [TESTING.md](TESTING.md).
+- Complete v1 download: all 122 pieces verified, 3,985,000 bytes, SHA-256 matches; proxy saw only `INTERESTED`, `REQUEST`, `NOT_INTERESTED`; zero forbidden client frames, zero client piece payload, zero inbound SYNs, zero listeners.
+- Tracker announces always carry `uploaded=0` and `port=0`; worker/tracker reports show zero payload uploaded.
+- Pure v2 and hybrid v1+v2 downloads from libtorrent complete with matching SHA-256.
+- Magnet metadata fetch uses only BEP 10 handshake and `ut_metadata` requests; injected `ut_metadata` data request and unsupported extension are refused/ignored; zero payload, no listeners.
+- Protection loss on tunnel down, interface replacement, partial def1 route and route change stops all transfer bytes; no packets reach the alternative route or IPv6.
+- See [TESTING.md](TESTING.md) for commands, individual checks and evidence paths.
+
+## Benchmark
+
+Controlled comparison on an isolated TUN network with one libtorrent reference seeder serving the same 16 MiB fixture (262,144 B pieces, 64 pieces) to BloodSwarm's worker engine and to libtorrent 2.1.3, with SHA-256 verification and zero payload upload checks. Host: AMD Ryzen 7 3700X, Linux 7.3.11. Raw evidence: [`docs/benchmark-v0.3.0-alpha.1.json`](docs/benchmark-v0.3.0-alpha.1.json); method: [docs/BENCHMARK.md](docs/BENCHMARK.md).
+
+| Link | Client | Engine time | Average | Peak | Max RSS | Verified |
+|---|---|---:|---:|---:|---:|---|
+| Proxy throttled 4 MB/s | BloodSwarm 0.3.0 worker | 5.539 s | 3,028,925 B/s | 10,037,628 B/s | 14,432 KB | 16 MiB SHA-256 ok, 0 B payload sent |
+| Proxy throttled 4 MB/s | libtorrent 2.1.3 | 4.962 s | 3,380,969 B/s | — | 28,144 KB | 16 MiB SHA-256 ok, 0 B payload upload |
+| Uncapped | BloodSwarm 0.3.0 worker | 0.247 s | 67,923,951 B/s | 67,923,951 B/s | 14,512 KB | 16 MiB SHA-256 ok, 0 B payload sent |
+| Uncapped | libtorrent 2.1.3 | 0.738 s | 22,710,161 B/s | — | 28,064 KB | 16 MiB SHA-256 ok, 0 B payload upload |
+
+These are single-run measurements on a loopback-style isolated TUN with one seeder, not a public-swarm or real-VPN benchmark.
+
+## Endurance
+
+`BS_ENDURANCE_DIR=/tmp/bs-endurance tests/independent/run_endurance.sh` runs the release worker binary in the isolated TUN network. Observed result: **36/36 checks passed** (evidence [`docs/endurance-v0.3.0-alpha.1.json`](docs/endurance-v0.3.0-alpha.1.json), run `/tmp/bs-endurance2`).
+
+- Soak: 8,000,000 bytes at a 24,000 B/s proxy rate; wall time **344.8 s** (>5 min), engine elapsed 318 s, 245/245 pieces, SHA-256 matched, average 23,919 B/s, peak 87,103 B/s. Peak worker RSS **11,848 KB**, peak FDs **9**, CPU ticks **240** (2.4 s at 100 Hz), zero client payload upload; protocol proxy saw only INTERESTED/REQUEST/NOT_INTERESTED/CANCEL (forbidden 0, piece payload 0).
+- Soak cycles: pause/cancel + restart at 3.5 s (resumed pieces preserved); 5-second forwarding outage + SIGKILL at 22.7 s (staging survives, forced-exit observed); corrupt staged byte rejected by recheck at 26.8 s; final completion with no staging leftovers and no orphan worker.
+- Disk write exhaustion (`RLIMIT_FSIZE`): worker fails closed (`state=3`, `could not size partial file`, no finalized file, zero payload), then completes after the limit is restored.
+- Simultaneous: two concurrent workers both complete with SHA-256 matches and zero payload. Selective: only selected files materialize (pieces_selected < pieces_total). Pure v2 and hybrid v2 complete with SHA-256 matches.
+- Magnet: BEP 9/10 metadata fetched and verified, download from fetched torrent matches SHA-256; metadata never served, zero payload.
+- VPN interruption: `tun0` link down produces `state=6` protection loss (`selected interface is not up`) with verified pieces preserved and zero payload; explicit recovery resumes and completes.
+
+## KDE UI + production worker integration
+
+`BS_UI_EVIDENCE_DIR=/tmp/bs-ui-test tests/independent/run_ui_worker_test.sh` drives the real KDE window launched inside the isolated TUN namespace (host `kdotool`/`ydotool`/`spectacle`, harness in `unshare -rmn` with genuine TUN and test-only `/etc/resolv.conf` mount). Production worker request files contain **no** `test_mode`/`allow_http`/`allow_private` flags; tracker/peer use public TEST-NET-2 addresses (`198.51.100.0/24`) so the production non-private endpoint policy applies, with an HTTPS tracker signed by a generated test CA.
+
+Observed result: **14/14 checks passed** (evidence [`docs/ui-worker-v0.3.0-alpha.1.json`](docs/ui-worker-v0.3.0-alpha.1.json), screenshots above). Steps verified interactively on KDE: Choose VPN validates `tun0`; Start launches the hidden production worker with live speed/progress; Pause stops it cleanly and preserves deterministic partial staging; Resume rechecks and restarts; completion verifies SHA-256, reports `uploaded=0`/`port=0` to the HTTPS tracker, keeps payload sent 0 B, and the protocol proxy sees only allowed download-only client messages.
 
 ## What works in this build
 
-- **Download-only engine** (`engine.blood`): policy gate, tracker client (`tracker.blood`, HTTPS in production, HTTP allowed only in the test harness), outbound-only peer connections, adaptive request pipeline 8->64, rarest-first piece selection, multiple candidate peers and recovery from slow or disconnected peers, cancellation and endgame cancels, staged exclusive files written with `pwrite`, `ftruncate` and `fsync` then renamed into place, SHA-1 (and v2 SHA-256 Merkle for hybrid) verification, refusal of incoming `REQUEST`, clean completion and JSON report.
-- **Local test**: BloodSwarm downloads a freshly generated 100,000-byte file from a first-party test peer over a private `AF_UNIX` socket pair, verifies it, injects a peer upload request and confirms it is refused. Temporary destination is cleaned up. v1 and hybrid v1+v2 pass.
-- **Blood Neon interface**: native setup, left rail with the permanent indicator (`DOWNLOAD ONLY`, `File uploads: Disabled`, `Seeding: Disabled`, `Torrent payload sent: 0 B`), download statistics card with measured current/peak/average speed, remaining size, ETA, sources, file integrity and VPN status, table with a download-speed column, inspector (Overview, Files, Pieces/Pulse, Peers -> Download sources, Trackers, Privacy), route/VPN selector, settings, privacy page, magnet review and onboarding `Privacy-first. Download-only. Built in Blood.`
-- **Statistics are measured**: speeds, bytes, elapsed time, source and refused-request counts come from the engine/local-test report; the payload-sent total sums engine-reported `payload_sent_bytes` (0). Idle current speed is 0 B/s.
-- **.torrent import** via native picker (`kdialog`), command-line/Open With arguments, bounded bencode/metainfo parsing, v1/v2/hybrid metadata, duplicate detection, magnet parsing with masked tracker review, private XDG state, session-only mode, history clearing that keeps files.
-- **Build and install**: user-local installer/update/uninstall scripts, desktop entry, icons, launcher on the KDE desktop, release tarball with SHA-256.
+- **Asynchronous download engine (`engine.blood`)**: nonblocking concurrent peer connect (`PendingConn`), outbound-only TCP, adaptive request pipeline bounded by measured peer throughput, rarest-first priority scheduling, timeout/cancel/endgame handling, stalled detection, multiple candidate peers and slow-peer replacement, runtime tunnel revalidation, staged private files with `pwrite`/`ftruncate`/`fsync`/rename, v1 SHA-1 and v2/hybrid SHA-256 Merkle verification, background verification/write pool, JSON progress status and completion report.
+- **Detached background worker (`worker.blood`)**: hidden `--bloodswarm-worker <job_dir>` mode for `download`, `metadata` and `recheck`; writes private request/status files atomically; enforces the same tunnel/HTTPS policy as production; watches the UI parent and cancels on parent death so no orphan keeps downloading; never listens and never serves metadata or file pieces.
+- **Download management (`main.blood`)**: persistent library, queue (`max_concurrent` 1–4), per-job Start/Resume, Pause, Stop, Force recheck, Restart, Remove (keeps files), Delete downloaded files with confirmation, selective file Include/Skip and priority cycling, local test, live progress/speed/ETA/current and peak/average speed, piece map, files list, sources, trackers and privacy inspector.
+- **Magnet and v2**: magnet paste with masked tracker review; metadata worker fetches and verifies metadata over BEP 9/10 narrow control messages, then downloads from the fetched torrent; pure v2 and hybrid v1+v2 torrents parse and verify; tracker tier failover.
+- **VPN/privacy policy (`policy.blood`)**: tunnel classification (`tun`, `tap`, `wireguard`, `ppp`; rejects Ethernet/Wi-Fi/bridge/veth/dummy/loopback/ipip), UP/IPv4/full-default-route-or-def1 validation, bind check, per-second revalidation with fail-closed protection loss.
+- **Blood Neon UI 2.0**: permanent download-only indicator; no upload graphs or ratios; all speeds/bytes/elapsed/source counts come from measured worker/engine reports; reduced-motion, session-only, concurrency and discovery preference persistence; privacy page explains limits honestly.
+- **Local test**: first-party isolated AF_UNIX socket-pair download, verification, injected upload request refusal and temporary-file cleanup for v1 and hybrid.
+- **Build and install**: user-local install/update/uninstall scripts, desktop entry, icons, release tarball with SHA-256.
 
-## Current limitations
+## Current limitations and unverified items
 
-These required capabilities are **not implemented or not fully verified** in this prerelease:
-
-- **Synchronous UI transfer.** `Start download` runs the engine synchronously on the UI thread. A transfer blocks repainting until it finishes; there is no live progress bar or background worker, and current speed is 0 B/s while the app is idle. Peak and average speed are measured from the completed transfer. This is not the full performance target.
-- **No asynchronous disk writer or parallel verification pool.** Disk writes and hash verification run inline in the engine loop (staged `pwrite` + `fsync`). Adaptive pipelining, rarest-first and peer recovery are implemented, but the engine is single-threaded.
-- **Production VPN transfer not live-tested.** No real VPN tunnel or second route exists on the development host. The complete/selective/kill-switch evidence uses the isolated test harness's explicit test-only policy (private addresses, HTTP tracker). The HTTPS tracker client, production bound-DNS path and real tunnel throughput are **UNVERIFIED** end-to-end. The policy gate (default route, loopback, missing interface, bind failure) is verified in the isolated namespace.
-- **Pure v2-only torrents** return a blocked error; v1 and hybrid v1+v2 download. No magnet metadata exchange (BEP 9), no DHT, PEX, UDP trackers, web seeds, UPnP, NAT-PMP or LAN discovery.
-- **Selective files** are supported by the engine and proven in the harness, but the desktop UI currently starts all non-pad files; there is no file-selection UI. No queue ordering/concurrency, rate limits, scheduling, deletion, or torrent creation UI. No tag editing, search/sort.
-- **Drag-and-drop** is not implemented; the native picker and CLI paths exist. High-DPI, reduced motion, full keyboard navigation and 1024x700 live interaction were not exhaustively verified.
-- Do not treat this alpha as anonymous. No independent security audit has been done.
-
-See [THREAT_MODEL.md](THREAT_MODEL.md), [ARCHITECTURE.md](ARCHITECTURE.md), [PROTOCOL_MATRIX.md](PROTOCOL_MATRIX.md) and [TESTING.md](TESTING.md).
-
-## Install on Fedora 45 (KDE Plasma Wayland)
-
-The release archive contains the binary, launcher template, icons, runtime library, installer scripts and documentation. Run as your normal user; no root is needed:
-
-```sh
-tar -xzf bloodswarm-0.2.0-alpha.1-linux-x86_64.tar.gz
-cd bloodswarm-0.2.0-alpha.1-linux-x86_64
-sh scripts/install.sh
-```
-
-The installer puts files only under your user account:
-
-- `~/.local/bin/bloodswarm`
-- `~/.local/lib/libwgpu_native.so` (resolved by the binary's `$ORIGIN/../lib` runpath)
-- `~/.local/share/applications/bloodswarm.desktop`
-- `~/.local/share/icons/hicolor/{16x16,32x32,48x48,128x128,256x256}/apps/bloodswarm.png` and `scalable/apps/bloodswarm.svg`
-- one launcher at the folder reported by `xdg-user-dir DESKTOP` (for example `~/Desktop/bloodswarm.desktop`), marked executable and, when GVfs metadata is available, `metadata::trusted=true`
-
-The installer registers support for `application/x-bittorrent` and `x-scheme-handler/magnet` and **keeps your existing default handlers**. It refreshes the desktop database and writes the previous defaults back if the cache refresh changed fallback order. Run `scripts/make-default.sh` only if you explicitly want BloodSwarm to become the default handler. No autostart entry is created.
-
-Runtime requirements (Fedora package names): `glibc`, `openssl-libs`, `freetype`, `harfbuzz`, `fontconfig`, `libxkbcommon`, `libxcb`, `wayland-libs-client`, `vulkan-loader`, a working Vulkan driver such as `mesa-vulkan-drivers` or the NVIDIA driver, `iproute` and `kdialog`. `libwgpu_native.so` is bundled.
-
-### Run the local test
-
-Start BloodSwarm from the desktop launcher or `~/.local/bin/bloodswarm`. The first screen is offline and advertises **Privacy-first. Download-only. Built in Blood.** Press **Run local test**. BloodSwarm downloads and verifies the generated file, refuses the test peer's upload request, adds a **Local test** entry marked `Completed (local test)`, and shows measured peak/average speed and `Torrent payload sent: 0 B`. Press **Choose VPN** to inspect interfaces; a normal default-route interface is refused with an explanation.
+- **Real commercial VPN not tested.** No real WireGuard/OpenVPN subscription was available. The production HTTPS/TLS path, bound DNS and genuine `tun0` policy are verified in the isolated namespace with a generated test CA; real commercial VPN server behavior and public-swarm throughput remain **UNVERIFIED**.
+- **Real OS suspend/wake not tested.** Tunnel/network interruption is covered by proxy forwarding pause, TUN down/up, replacement and netns tests; host suspend/wake is **UNVERIFIED**.
+- **Drag-and-drop is BLOCKED by the Linux host toolkit.** No file-drop event API is exposed to the Blood app; **Add .torrent** uses the native picker and CLI/Open-With arguments. Drag-and-drop from a file manager is not available.
+- **No discovery implementations.** DHT, PEX, LSD, UPnP/NAT-PMP and UDP trackers are intentionally absent; discovery preferences only store user intent.
+- **No rate limits.** There is no download speed limit control and no upload limit because file upload does not exist.
+- **Piece-map tile click.** The Pieces (Pulse) map renders all piece tiles and the selected file row works, but clicking an individual tile did not change inspector selection in the KDE test; per-tile inspection is **UNVERIFIED**.
+- **Single-machine evidence.** Benchmark and endurance numbers are isolated-network measurements on one host, not a public-swarm comparison.
+- **No independent security audit.** Alpha quality; use synthetic or non-sensitive test torrents first.
 
 ## Build from source
 
-The compiler version is pinned in `package.blood` (`toolchain: "0.0.25"`, package version `0.2.0`), and `package.lock` pins the Blood UI dependencies. Install Blood 0.0.25 and Clang/Lld 16 or newer. Building the native UI needs the Fedora development headers for Wayland, XCB, xkbcommon, FreeType, HarfBuzz, Fontconfig and OpenSSL, plus `wgpu-native` v29 headers and library.
+The compiler version is pinned in `package.blood` (`toolchain: "0.0.25"`, package version `0.3.0`), and `package.lock` pins the Blood UI dependencies. Install Blood 0.0.25 and Clang/Lld 16 or newer. Building the native UI needs Fedora development headers for Wayland, XCB, xkbcommon, FreeType, HarfBuzz, Fontconfig and OpenSSL, plus `wgpu-native` v29 headers and library.
 
-This repository was developed on Fedora 45 with system headers kept untouched: `tools/wgpu-cc` adds a project-local `wgpu-native` library and rpath, and `tools/blood-ns.sh` runs the compiler in a private user mount namespace with project-local headers under `.native/`. `.native/` is not committed. A plain build on a machine where those headers are installed system-wide is:
+This repository was developed on Fedora 45 with system headers kept untouched: `tools/wgpu-cc` adds a project-local `wgpu-native` library and rpath, and `tools/blood-ns.sh` runs the compiler in a private user mount namespace with project-local headers under `.native/`. `.native/` is not committed. A plain build where headers are system-wide:
 
 ```sh
 BLOODSWARM_RELEASE_RPATH=1 BLOOD_CC=tools/wgpu-cc blood build -o bloodswarm
@@ -105,27 +111,33 @@ blood test metainfo_tests.blood
 blood test localtest_tests.blood
 blood test download_only_tests.blood
 blood test engine_ref_tests.blood
+blood test policy_tests.blood
+blood test worker_tests.blood
 ```
 
-Independent verification (needs `unshare`, `tcpdump`, `iproute2` and libtorrent in a test-only virtualenv):
+Independent suites (need `unshare`, `tcpdump`, `iproute2` and libtorrent in a test-only virtualenv):
 
 ```sh
 python3.12 -m venv /tmp/refclient-venv
 /tmp/refclient-venv/bin/pip install libtorrent
 BS_EVIDENCE_DIR=/tmp/bloodswarm-independent-evidence tests/independent/run_verified_download.sh
+BS_BENCH_DIR=/tmp/bloodswarm-benchmark tests/independent/run_benchmark.sh
+BS_ENDURANCE_DIR=/tmp/bloodswarm-endurance tests/independent/run_endurance.sh
 ```
 
-For development-only screenshots and fixtures the app accepts test environment variables (`BLOODSWARM_SCENARIO=local|local-hybrid`, `BLOODSWARM_TAB=0..5`, `BLOODSWARM_WINDOW=WxH`, `BLOODSWARM_INSPECTOR=closed`). They do not start outside network traffic and do not enable upload or seeding.
+Development-only UI env hooks (`BLOODSWARM_SCENARIO=local|local-hybrid`, `BLOODSWARM_TAB=0..5`, `BLOODSWARM_WINDOW=WxH`, `BLOODSWARM_INSPECTOR=closed`) do not start outside network traffic and do not enable upload or seeding.
 
-## Upgrade and removal
+## Install, upgrade and removal
 
-- Upgrade: `sh scripts/update.sh bloodswarm-<newer>-linux-x86_64.tar.gz`, or extract a newer release and run its `scripts/install.sh`. Settings, library state and downloads are kept.
-- Remove: `sh scripts/uninstall.sh` (or from an extracted release). It removes the binary, library, desktop entry, launcher, icons and only BloodSwarm's own MIME association lines. Downloads, settings and library state are kept. Add `--purge` to remove BloodSwarm settings and state as well; downloads are still not deleted.
-- Session-only mode and clear-history never delete downloaded files. Deletion of downloaded data is not implemented.
+Download `bloodswarm-0.3.0-alpha.1-linux-x86_64.tar.gz` and its `SHA256SUMS` from the GitHub release, verify with `sha256sum -c SHA256SUMS`, extract, and run `sh scripts/install.sh` inside the extracted directory (or `scripts/install.sh --prefix <dir>` for a clean prefix).
+
+- Upgrade: `sh scripts/update.sh bloodswarm-0.3.0-alpha.1-linux-x86_64.tar.gz`. Settings, library state and downloads are kept.
+- Remove: `sh scripts/uninstall.sh`. Downloads, settings and library state are kept. Add `--purge` to remove BloodSwarm settings and state; downloads are still not deleted.
+- Session-only mode and clear-history never delete downloaded files. Deletion of downloaded files requires the explicit confirmation dialog.
 
 ## Tests
 
-`29/29` first-party Blood tests pass on the development machine: bencode 9, native 6, metainfo 6, local test 2, download-only regression 5, engine harness 1. The independent verification suite adds `74/74` checks against libtorrent, the proxy and `tcpdump`. See [TESTING.md](TESTING.md) and [CHANGELOG.md](CHANGELOG.md). GitHub Actions runs the Blood suites and the independent job; CI is not a substitute for hardware and desktop verification.
+`33/33` first-party Blood tests pass on the development machine: bencode 9, native 6, metainfo 6, local test 2, download-only regression 5, engine harness 1, policy 3, worker harness 1. The independent verification suite adds `193/193` checks against libtorrent, the proxy, bound DNS and `tcpdump`; the endurance suite adds `36/36`; the KDE UI + production worker integration adds `14/14`. The controlled benchmark, endurance and KDE interactive checks are documented in [TESTING.md](TESTING.md) and [CHANGELOG.md](CHANGELOG.md). GitHub Actions runs the Blood suites and the independent job; CI is not a substitute for hardware and desktop verification.
 
 ## License
 

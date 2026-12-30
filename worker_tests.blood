@@ -1,0 +1,22 @@
+/// Harness for exercising the real background worker entry point from the
+/// independent verification suite. When BLOODSWARM_WORKER_DIR is unset this
+/// test does nothing (safe for offline CI).
+namespace bloodswarm.workertest
+
+priv fn env_text(name: str) -> str needs { std.sys.Env } {
+    try { std.os.env(name)? } catch { _ => "" }
+}
+
+test "background worker job harness" {
+    provide { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.SystemFs, std.sys.Threads.Live, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = env_text("BLOODSWARM_WORKER_DIR")
+        if dir.len() > 0 {
+            let code = bloodswarm.worker.run_job(dir)
+            if env_text("BLOODSWARM_WORKER_EXPECT_EXIT") == "0" {
+                assert code == 0u8
+            } else {
+                assert code != 0u8
+            }
+        }
+    }
+}

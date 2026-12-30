@@ -1,138 +1,321 @@
 /// Download-only BitTorrent engine.
 ///
 /// Scope: outgoing peer TCP connections only; no incoming listener; HTTP/HTTPS
-/// trackers; v1 and hybrid verification through v1 piece hashes; file selection;
-/// staged writes finalized by rename; adaptive request pipelining across peers.
+/// trackers; v1, hybrid and pure v2 verification; file selection; persistent
+/// resume with hash recheck; adaptive request pipelining across peers.
 ///
-/// Upload invariant: the engine only calls peer.send_download_msg, which permits
-/// INTERESTED, NOT_INTERESTED, REQUEST and CANCEL. It never sends PIECE, HAVE,
-/// BITFIELD or extension messages. Incoming REQUEST/CANCEL/EXTENDED messages are
-/// ignored and counted, never answered. Completion closes every peer socket and
-/// marks the job Completed; there is no seeding state or code path.
+/// Upload invariant: every peer message goes through
+/// peer.send_download_msg_accounted, which permits only INTERESTED,
+/// NOT_INTERESTED, REQUEST and CANCEL. It refuses PIECE, HAVE, BITFIELD and
+/// extension messages before serialization and counts the attempt. Incoming
+/// REQUEST/CANCEL/EXTENDED messages are ignored and counted, never answered.
+/// Completion closes every peer socket and marks the job Completed; there is
+/// no seeding state or code path.
 namespace bloodswarm.engine
 
 pub const STATE_BLOCKED: u8 = 0
+pub const STATE_RUNNING: u8 = 1
 pub const STATE_COMPLETED: u8 = 2
 pub const STATE_FAILED: u8 = 3
+pub const STATE_STALLED: u8 = 4
+pub const STATE_PAUSED: u8 = 5
+pub const STATE_PROTECTION_LOST: u8 = 6
 
 pub struct Policy {
-    /// Isolated test swarm only: private/loopback endpoints, HTTP opt-in, test DNS.
-    /// The application UI never constructs this mode.
+    /// Isolated test swarm only: private endpoints, HTTP opt-in, test DNS file.
+    /// Production tunnel validation still runs in test mode. The UI never
+    /// constructs test mode.
     pub test_mode: bool = false,
-    pub device: str = "",
-    pub local_ip: str = "",
-    pub allow_http: bool = false,
-    pub allow_private: bool = false,
+    pub device: str = ""
+    pub local_ip: str = ""
+    pub allow_http: bool = false
+    pub allow_private: bool = false
 }
 
 pub struct Config {
-    pub torrent: bloodswarm.metainfo.Torrent = bloodswarm.metainfo.Torrent {},
-    pub destination: str = "",
-    pub selected: Vec<bool> = [],
-    pub policy: Policy = Policy {},
-    pub extra_peers: Vec<bloodswarm.tracker.PeerAddr> = [],
-    pub trackers: Vec<str> = [],
-    pub max_peers: u64 = 24,
-    pub max_duration_ms: u64 = 120_000,
+    pub torrent: bloodswarm.metainfo.Torrent = bloodswarm.metainfo.Torrent {}
+    pub destination: str = ""
+    pub selected: Vec<bool> = []
+    /// Optional per-file priorities aligned with torrent.files (0 skipped, 1 low,
+    /// 2 normal, 3 high). When present it also defines file selection.
+    pub file_priority: Vec<u8> = []
+    pub policy: Policy = Policy {}
+    pub extra_peers: Vec<bloodswarm.tracker.PeerAddr> = []
+    pub trackers: Vec<str> = []
+    pub tracker_tiers: Vec<Vec<str>> = []
+    pub max_peers: u64 = 24
+    /// Optional explicit hard limit. 0 (default) means unlimited; healthy
+    /// downloads can run indefinitely.
+    pub max_duration_ms: u64 = 0
+    /// Recoverable stall threshold: no received bytes for this long pauses the
+    /// transfer with verified pieces kept for resume.
+    pub inactivity_timeout_ms: u64 = 60_000
+    /// Optional progress file written atomically during the transfer.
+    pub progress_path: str = ""
+    /// Optional cancellation marker file. Its presence pauses the transfer.
+    pub cancel_path: str = ""
 }
 
 pub struct Report {
-    pub ok: bool = false,
-    pub state: u8 = STATE_FAILED,
-    pub error: str = "",
-    pub info_hash: str = "",
-    pub pieces_total: u64 = 0,
-    pub pieces_selected: u64 = 0,
-    pub pieces_verified: u64 = 0,
-    pub total_download_bytes: u64 = 0,
-    pub verified_bytes: u64 = 0,
-    pub downloaded_bytes: u64 = 0,
-    pub payload_sent_bytes: u64 = 0,
-    pub piece_msgs_sent: u64 = 0,
-    pub control_msgs_sent: u64 = 0,
-    pub refused_requests: u64 = 0,
-    pub ignored_extended: u64 = 0,
-    pub trackers_announced: u64 = 0,
-    pub tracker_errors: u64 = 0,
-    pub completed_event_reported: bool = false,
-    pub peers_connected: u64 = 0,
-    pub peers_failed: u64 = 0,
-    pub peak_speed_bps: u64 = 0,
-    pub avg_speed_bps: u64 = 0,
-    pub elapsed_ms: u64 = 0,
-    pub files_selected: u64 = 0,
-    pub files_written: u64 = 0,
-    pub selective: bool = false,
-    pub listening_sockets: u64 = 0,
-    pub stopped_cleanly: bool = true,
+    pub ok: bool = false
+    pub state: u8 = STATE_FAILED
+    pub error: str = ""
+    pub info_hash: str = ""
+    pub pieces_total: u64 = 0
+    pub pieces_selected: u64 = 0
+    pub pieces_verified: u64 = 0
+    pub total_download_bytes: u64 = 0
+    pub verified_bytes: u64 = 0
+    pub downloaded_bytes: u64 = 0
+    pub resumed_pieces: u64 = 0
+    pub resumed_bytes: u64 = 0
+    /// Measured file-payload bytes sent at the wire serialization boundary.
+    pub payload_sent_bytes: u64 = 0
+    pub piece_msgs_sent: u64 = 0
+    pub control_msgs_sent: u64 = 0
+    pub control_bytes_sent: u64 = 0
+    pub forbidden_attempts: u64 = 0
+    pub refused_requests: u64 = 0
+    pub ignored_extended: u64 = 0
+    pub trackers_announced: u64 = 0
+    pub tracker_errors: u64 = 0
+    pub tracker_status: str = ""
+    pub announce_interval_s: u64 = 1800
+    pub completed_event_reported: bool = false
+    pub peers_connected: u64 = 0
+    pub peers_failed: u64 = 0
+    pub slow_peers_replaced: u64 = 0
+    pub peak_speed_bps: u64 = 0
+    pub avg_speed_bps: u64 = 0
+    pub elapsed_ms: u64 = 0
+    pub files_selected: u64 = 0
+    pub files_written: u64 = 0
+    pub selective: bool = false
+    pub listening_sockets: u64 = 0
+    pub resumable: bool = false
+    pub stalled: bool = false
+    pub protection_lost: bool = false
+    pub stopped_cleanly: bool = true
+}
+
+/// Thread/process-portable live progress record for UI polling.
+pub struct Progress {
+    pub state: u8 = 0
+    pub running: bool = false
+    pub info_hash: str = ""
+    pub pieces_total: u64 = 0
+    pub pieces_selected: u64 = 0
+    pub pieces_verified: u64 = 0
+    pub total_download_bytes: u64 = 0
+    pub verified_bytes: u64 = 0
+    pub downloaded_bytes: u64 = 0
+    pub resumed_pieces: u64 = 0
+    pub resumed_bytes: u64 = 0
+    pub speed_bps: u64 = 0
+    pub peak_speed_bps: u64 = 0
+    pub avg_speed_bps: u64 = 0
+    pub elapsed_ms: u64 = 0
+    pub sources_active: u64 = 0
+    pub sources_connected: u64 = 0
+    pub peers_failed: u64 = 0
+    pub refused_requests: u64 = 0
+    pub file_payload_bytes_sent: u64 = 0
+    pub control_bytes_sent: u64 = 0
+    pub control_msgs_sent: u64 = 0
+    pub piece_msgs_sent: u64 = 0
+    pub forbidden_attempts: u64 = 0
+    pub listening_sockets: u64 = 0
+    pub trackers_announced: u64 = 0
+    pub tracker_errors: u64 = 0
+    pub tracker_ok: bool = false
+    pub tracker_status: str = ""
+    pub completed_reported: bool = false
+    pub protection_lost: bool = false
+    pub stalled: bool = false
+    pub resumable: bool = false
+    pub error: str = ""
+    pub piece_map: Vec<u8> = []
+    pub tracker_lines: Vec<str> = []
 }
 
 struct Peer {
-    fd: i32 = -1,
-    ip: [u8; 4] = [0, 0, 0, 0],
-    port: u16 = 0,
-    active: bool = false,
-    choking: bool = true,
-    bitfield: Vec<u8> = [],
-    rx: Vec<u8> = [],
-    in_flight: u64 = 0,
-    pipeline: u64 = 8,
-    blocks_ok: u64 = 0,
-    timeouts: u64 = 0,
-    bytes_down: u64 = 0,
-    dead: bool = false,
+    fd: i32 = -1
+    ip: [u8; 4] = [0, 0, 0, 0]
+    port: u16 = 0
+    active: bool = false
+    choking: bool = true
+    bitfield: Vec<u8> = []
+    rx: Vec<u8> = []
+    rx_pos: u64 = 0
+    in_flight: u64 = 0
+    pipeline: u64 = 8
+    blocks_ok: u64 = 0
+    timeouts: u64 = 0
+    bytes_down: u64 = 0
+    dead: bool = false
+    start_ms: u64 = 0
+    last_rx_ms: u64 = 0
+    slow_checked: bool = false
+}
+
+struct PendingConn {
+    fd: i32 = -1
+    ip: [u8; 4] = [0, 0, 0, 0]
+    port: u16 = 0
+    phase: u8 = 0
+    buf: Vec<u8> = []
+    start_ms: u64 = 0
 }
 
 struct Piece {
-    selected: bool = false,
-    have: bool = false,
-    blocked_out: bool = false,
-    buffer: Vec<u8> = [],
-    blocks: u64 = 0,
-    block_state: Vec<u8> = [],
-    got: u64 = 0,
-    attempts: u64 = 0,
+    selected: bool = false
+    have: bool = false
+    blocked_out: bool = false
+    buffer: Vec<u8> = []
+    blocks: u64 = 0
+    block_state: Vec<u8> = []
+    got: u64 = 0
+    attempts: u64 = 0
 }
 
 struct Req {
-    piece: u64 = 0,
-    begin: u64 = 0,
-    len: u64 = 0,
-    peer: u64 = 0,
-    deadline: u64 = 0,
+    piece: u64 = 0
+    begin: u64 = 0
+    len: u64 = 0
+    peer: u64 = 0
+    deadline: u64 = 0
+}
+
+struct Announcer {
+    tiers: Vec<Vec<str>> = []
+    interval_ms: u64 = 1_800_000
+    next_ms: u64 = 0
+    last_ok: bool = false
+    last_status: str = ""
+    lines: Vec<str> = []
+    active_tier: u64 = 0
+}
+
+// Bounded background verification + disk writer. Up to three pieces are hashed and
+// written concurrently; the main engine thread continues network I/O. Results are
+// joined on the main thread, preserving single-threaded protocol state.
+struct VerifyJob {
+    t: bloodswarm.metainfo.Torrent = bloodswarm.metainfo.Torrent {}
+    p: u64 = 0
+    plen: u64 = 0
+    buf: Vec<u8> = []
+    fds: Vec<i32> = []
+}
+
+struct VerifyOut {
+    p: u64 = 0
+    good: bool = false
+    write_ok: bool = false
+}
+
+struct VerifyTask {
+    p: u64 = 0
+    h: Option<std.sys.Thread<VerifyOut>> = .None
+}
+
+struct VerifyPool {
+    tasks: Vec<VerifyTask> = Vec.new_linear<VerifyTask>()
+}
+
+priv fn verify_and_write(move j: VerifyJob) -> VerifyOut needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys } {
+    let out = VerifyOut { p: j.p }
+    if j.buf.len() != j.plen || j.plen == 0 { return out }
+    if !bloodswarm.metainfo.verify_piece(j.t, j.p, j.buf.view_of()) { return out }
+    out.good = true
+    out.write_ok = true
+    if j.t.has_v1 {
+        let start = j.p * j.t.piece_length
+        let end = start + j.buf.len()
+        for fi in 0..j.t.files.len() {
+            if fi >= j.fds.len() || j.fds[fi] < 0 { continue }
+            let f = j.t.files[fi]
+            let f_start = f.offset
+            let f_end = f.offset + f.length
+            let ov_start = if start > f_start { start } else { f_start }
+            let ov_end = if end < f_end { end } else { f_end }
+            if ov_end > ov_start {
+                let src = ov_start - start
+                let dst = ov_start - f_start
+                let n = ov_end - ov_start
+                if !bloodswarm.native.fs_pwrite_all(j.fds[fi], j.buf[src..src + n], dst) { out.write_ok = false; return out }
+            }
+        }
+        return out
+    }
+    for fi in 0..j.t.files.len() {
+        let f = j.t.files[fi]
+        if f.is_pad || f.length == 0 { continue }
+        if j.p >= f.first_piece && j.p < f.first_piece + f.piece_count {
+            if fi >= j.fds.len() || j.fds[fi] < 0 { out.write_ok = false; return out }
+            let local_off = (j.p - f.first_piece) * j.t.piece_length
+            if !bloodswarm.native.fs_pwrite_all(j.fds[fi], j.buf.view_of(), local_off) { out.write_ok = false; return out }
+            return out
+        }
+    }
+    out.write_ok = false
+    out
 }
 
 struct Engine {
-    t: bloodswarm.metainfo.Torrent = bloodswarm.metainfo.Torrent {},
-    info_hash: [u8; 20] = [0u8; 20],
-    peer_id: [u8; 20] = [0u8; 20],
-    test_mode: bool = false,
-    allow_http: bool = false,
-    device: str = "",
-    local_ip: [u8; 4] = [0, 0, 0, 0],
-    allow_private: bool = false,
-    dest: str = "",
-    staging: str = "",
-    pieces: Vec<Piece> = [],
-    peers: Vec<Peer> = [],
-    reqs: Vec<Req> = [],
-    candidates: Vec<bloodswarm.tracker.PeerAddr> = [],
-    next_candidate: u64 = 0,
-    max_peers: u64 = 24,
-    fds: Vec<i32> = [],
-    selected_flags: Vec<bool> = [],
-    report: Report = Report {},
-    start_ms: u64 = 0,
-    last_sample_ms: u64 = 0,
-    sample_bytes: u64 = 0,
-    fatal: str = "",
-    done: bool = false,
+    t: bloodswarm.metainfo.Torrent = bloodswarm.metainfo.Torrent {}
+    info_hash: [u8; 20] = [0u8; 20]
+    peer_id: [u8; 20] = [0u8; 20]
+    test_mode: bool = false
+    allow_http: bool = false
+    device: str = ""
+    local_ip: [u8; 4] = [0, 0, 0, 0]
+    tunnel_index: u32 = 0
+    allow_private: bool = false
+    dest: str = ""
+    staging: str = ""
+    pieces: Vec<Piece> = []
+    piece_map: Vec<u8> = []
+    piece_prio: Vec<u8> = []
+    verify_queue: Vec<u64> = []
+    verify_active: u64 = 0
+    peers: Vec<Peer> = []
+    pending: Vec<PendingConn> = []
+    reqs: Vec<Req> = []
+    candidates: Vec<bloodswarm.tracker.PeerAddr> = []
+    next_candidate: u64 = 0
+    max_peers: u64 = 24
+    fds: Vec<i32> = []
+    selected_flags: Vec<bool> = []
+    report: Report = Report {}
+    ws: bloodswarm.peer.WireStats = bloodswarm.peer.WireStats {}
+    audit: bloodswarm.native.SocketAudit = bloodswarm.native.SocketAudit {}
+    ann: Announcer = Announcer {}
+    start_ms: u64 = 0
+    last_sample_ms: u64 = 0
+    sample_bytes: u64 = 0
+    cur_speed_bps: u64 = 0
+    last_progress_ms: u64 = 0
+    last_bytes_seen: u64 = 0
+    last_policy_check_ms: u64 = 0
+    last_slow_check_ms: u64 = 0
+    prog_path: str = ""
+    cancel_path: str = ""
+    last_progress_write_ms: u64 = 0
+    inactivity_timeout_ms: u64 = 60_000
+    max_duration_ms: u64 = 0
+    fatal: str = ""
+    protection_err: str = ""
+    protection_lost: bool = false
+    cancelled: bool = false
+    stalled: bool = false
+    done: bool = false
 }
 
 pub fn Report.json(r: Report) -> str {
     let e = json_escape(r.error)
     let h = json_escape(r.info_hash)
-    "{\"ok\":${r.ok},\"state\":${r.state},\"error\":\"${e}\",\"info_hash\":\"${h}\",\"pieces_total\":${r.pieces_total},\"pieces_selected\":${r.pieces_selected},\"pieces_verified\":${r.pieces_verified},\"total_download_bytes\":${r.total_download_bytes},\"verified_bytes\":${r.verified_bytes},\"downloaded_bytes\":${r.downloaded_bytes},\"payload_sent_bytes\":${r.payload_sent_bytes},\"piece_msgs_sent\":${r.piece_msgs_sent},\"control_msgs_sent\":${r.control_msgs_sent},\"refused_requests\":${r.refused_requests},\"ignored_extended\":${r.ignored_extended},\"trackers_announced\":${r.trackers_announced},\"tracker_errors\":${r.tracker_errors},\"completed_event_reported\":${r.completed_event_reported},\"peers_connected\":${r.peers_connected},\"peers_failed\":${r.peers_failed},\"peak_speed_bps\":${r.peak_speed_bps},\"avg_speed_bps\":${r.avg_speed_bps},\"elapsed_ms\":${r.elapsed_ms},\"files_selected\":${r.files_selected},\"files_written\":${r.files_written},\"selective\":${r.selective},\"listening_sockets\":${r.listening_sockets},\"stopped_cleanly\":${r.stopped_cleanly}}"
+    let ts = json_escape(r.tracker_status)
+    "{\"ok\":${r.ok},\"state\":${r.state},\"error\":\"${e}\",\"info_hash\":\"${h}\",\"pieces_total\":${r.pieces_total},\"pieces_selected\":${r.pieces_selected},\"pieces_verified\":${r.pieces_verified},\"total_download_bytes\":${r.total_download_bytes},\"verified_bytes\":${r.verified_bytes},\"downloaded_bytes\":${r.downloaded_bytes},\"resumed_pieces\":${r.resumed_pieces},\"resumed_bytes\":${r.resumed_bytes},\"payload_sent_bytes\":${r.payload_sent_bytes},\"piece_msgs_sent\":${r.piece_msgs_sent},\"control_msgs_sent\":${r.control_msgs_sent},\"control_bytes_sent\":${r.control_bytes_sent},\"forbidden_attempts\":${r.forbidden_attempts},\"refused_requests\":${r.refused_requests},\"ignored_extended\":${r.ignored_extended},\"trackers_announced\":${r.trackers_announced},\"tracker_errors\":${r.tracker_errors},\"tracker_status\":\"${ts}\",\"announce_interval_s\":${r.announce_interval_s},\"completed_event_reported\":${r.completed_event_reported},\"peers_connected\":${r.peers_connected},\"peers_failed\":${r.peers_failed},\"slow_peers_replaced\":${r.slow_peers_replaced},\"peak_speed_bps\":${r.peak_speed_bps},\"avg_speed_bps\":${r.avg_speed_bps},\"elapsed_ms\":${r.elapsed_ms},\"files_selected\":${r.files_selected},\"files_written\":${r.files_written},\"selective\":${r.selective},\"listening_sockets\":${r.listening_sockets},\"resumable\":${r.resumable},\"stalled\":${r.stalled},\"protection_lost\":${r.protection_lost},\"stopped_cleanly\":${r.stopped_cleanly}}"
 }
 
 priv fn json_escape(s: str) -> str {
@@ -151,9 +334,34 @@ priv fn json_escape(s: str) -> str {
     std.text.from_utf8_lossy(v.view_of())
 }
 
+priv fn one_line(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '\n' || c == '\r' { out.push_byte(' ') } else { out.push_byte(c) }
+    }
+    let v = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+priv fn mask_tracker_url(url: str) -> str {
+    let b = std.bytes.of_str(url)
+    for i in 0..b.len() {
+        if b[i] == '?' {
+            return "${std.text.from_utf8_lossy(b[0..i])}?..."
+        }
+    }
+    url.clone()
+}
+
+priv fn ip_eq(a: [u8; 4], b: [u8; 4]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
 fn peer_id_random() -> [u8; 20] needs { bloodswarm.native.NetSys } {
     let id = [0u8; 20]
-    let prefix = std.bytes.of_str("-BS0200-")
+    let prefix = std.bytes.of_str("-BS0300-")
     for i in 0..8u64 { id[i] = prefix[i] }
     let _ = try { bloodswarm.native.fill_random(mut id[8..20])?; true } catch { _ => false }
     id
@@ -164,108 +372,16 @@ priv fn same20(a: [u8; 20], b: [u8; 20]) -> bool {
     true
 }
 
-fn read_text_limited(path: str, max: u64) -> str needs { std.sys.Fs } {
-    let r = try { std.sys.Fs.read_regular_bounded(path, max)? } catch { _ => return "" }
-    std.text.from_utf8_lossy(r.view_of())
-}
-
-priv fn default_route_iface() -> str needs { std.sys.Fs } {
-    let txt = read_text_limited("/proc/net/route", 65_536)
-    let b = std.bytes.of_str(txt)
-    let start: u64 = 0
-    for i in 0..b.len() + 1u64 {
-        if i == b.len() || b[i] == '\n' {
-            let line = b[start..i]
-            let p: u64 = 0
-            while p < line.len() && line[p] != ' ' && line[p] != '\t' { p += 1 }
-            let iface = std.text.from_utf8_lossy(line[0..p])
-            while p < line.len() && (line[p] == ' ' || line[p] == '\t') { p += 1 }
-            let ds = p
-            while p < line.len() && line[p] != ' ' && line[p] != '\t' { p += 1 }
-            let dest = std.text.from_utf8_lossy(line[ds..p])
-            if iface != "Iface" && dest == "00000000" && iface.len() > 0 { return iface }
-            start = i + 1
-        }
-    }
-    ""
-}
-
-priv fn parse_inet_from_ip_output(out: str) -> (bool, [u8; 4]) needs { std.sys.Env } {
-    let ip: [u8; 4] = [0, 0, 0, 0]
-    let b = std.bytes.of_str(out)
-    let tag = std.bytes.of_str(" inet ")
-    let at: u64 = 0xFFFF_FFFF_FFFF_FFFF
-    for i in 0..b.len() + 1u64 {
-        if i + 6 <= b.len() && b[i] == tag[0] && b[i + 1] == tag[1] && b[i + 2] == tag[2] && b[i + 3] == tag[3] && b[i + 4] == tag[4] && b[i + 5] == tag[5] {
-            at = i + 6
-            break
-        }
-    }
-    if at == 0xFFFF_FFFF_FFFF_FFFF { return (false, ip) }
-    let oct: u64 = 0
-    let cur: u32 = 0
-    let digits: u32 = 0
-    let i = at
-    while i < b.len() {
-        let c = b[i]
-        if c >= '0' && c <= '9' {
-            cur = cur * 10 + (c - '0').to_u32()
-            digits += 1
-            if digits > 3 || cur > 255 { return (false, ip) }
-            i += 1
-        } else if c == '.' || c == '/' || c == ' ' {
-            if oct >= 4 || digits == 0 { return (false, ip) }
-            ip[oct] = cur.to_u8()
-            oct += 1
-            if c != '.' { break }
-            cur = 0
-            digits = 0
-            i += 1
-            if oct == 4 { break }
-        } else { break }
-    }
-    if oct != 4 { return (false, ip) }
-    (true, ip)
-}
-
-priv fn interface_ipv4(device: str) -> (bool, [u8; 4]) needs { std.sys.Process, std.sys.Env } {
-    let ip: [u8; 4] = [0, 0, 0, 0]
-    if device.len() == 0 || device.len() > 32 { return (false, ip) }
-    let args: Vec<str> = []
-    args.push("-4")
-    args.push("-o")
-    args.push("addr")
-    args.push("show")
-    args.push("dev")
-    args.push(device.clone())
-    let cmd = std.sys.Command { program: "ip", args, cwd: "", env: .None, stdout: .Capture, stderr: .Capture, timeout_ns: 5_000_000_000u64, raw_win_args: .None }
-    let res = try { std.sys.Process.run(cmd)? } catch { _ => return (false, ip) }
-    parse_inet_from_ip_output(res.stdout.clone())
-}
-
-priv fn parse_policy_ip(cfg: Config) -> (bool, [u8; 4], str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn parse_policy_ip(cfg: Config) -> (bool, [u8; 4], str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, bloodswarm.native.NetSys } {
     let ip: [u8; 4] = [0, 0, 0, 0]
     if cfg.policy.device.len() == 0 { return (false, ip, "no bound interface selected; download blocked") }
-    if cfg.policy.device.len() > 32 { return (false, ip, "interface name is too long") }
-    if cfg.policy.test_mode {
-        if !cfg.policy.allow_private { return (false, ip, "test mode requires allow_private and stays on private endpoints") }
-        let (ok, pip) = bloodswarm.tracker.parse_ipv4(cfg.policy.local_ip)
-        if !ok { return (false, ip, "test mode requires an explicit local IPv4 address") }
-        return (true, pip, "")
+    if cfg.policy.test_mode && !cfg.policy.allow_private {
+        return (false, ip, "test mode requires allow_private and stays on private endpoints")
     }
-    if cfg.policy.device == "lo" { return (false, ip, "loopback is not a VPN tunnel") }
-    let dr = default_route_iface()
-    if dr.len() > 0 && dr == cfg.policy.device {
-        return (false, ip, "selected interface carries the default route; kill-switch refuses it")
-    }
-    let (ok, vip) = interface_ipv4(cfg.policy.device)
-    if !ok { return (false, ip, "selected interface has no IPv4 address; IPv6 is blocked") }
-    if cfg.policy.local_ip.len() > 0 {
-        let (uok, uip) = bloodswarm.tracker.parse_ipv4(cfg.policy.local_ip)
-        if !uok || uip[0] != vip[0] || uip[1] != vip[1] || uip[2] != vip[2] || uip[3] != vip[3] {
-            return (false, ip, "local address does not match the selected interface")
-        }
-    }
+    // Same tunnel validation for production and isolated tests: genuine tunnel
+    // type, up/running link, IPv4, full-tunnel route policy and bound test socket.
+    let (ok, vip, err) = bloodswarm.policy.validate_tunnel(cfg.policy.device, cfg.policy.local_ip)
+    if !ok { return (false, ip, err) }
     (true, vip, "")
 }
 
@@ -273,61 +389,216 @@ priv fn endpoint_allowed(ip: [u8; 4], test_mode: bool) -> bool {
     if test_mode {
         return bloodswarm.tracker.is_private_or_local(ip) && ip[0] != 0
     }
-    return !bloodswarm.tracker.is_private_or_local(ip)
+    !bloodswarm.tracker.is_private_or_local(ip)
 }
 
-priv fn send_control(fd: i32, id: i32, payload: [u8]) -> bool needs { bloodswarm.native.NetSys } {
-    // Single choke point for every engine peer message. Only control messages pass.
-    if bloodswarm.peer.is_forbidden_download_msg(id) { return false }
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.lstat(path)?; true } catch { _ => false }
+}
+
+/// Single choke point for every engine peer message. Only counted control
+/// messages pass; forbidden IDs are refused before serialization.
+priv fn send_control(mut e: Engine, fd: i32, id: i32, payload: [u8]) -> bool needs { bloodswarm.native.NetSys } {
+    if bloodswarm.peer.is_forbidden_download_msg(id) {
+        e.ws.forbidden_attempts += 1
+        return false
+    }
     try {
-        bloodswarm.peer.send_download_msg(fd, id, payload)?
+        bloodswarm.peer.send_download_msg_accounted(fd, id, payload, mut e.ws)?
         true
     } catch { _ => false }
 }
 
-priv fn setup_staging(mut e: Engine) -> bool needs { std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys } {
-    if e.dest.len() == 0 || e.dest.len() > 3000 { return false }
-    if !bloodswarm.native.mkdir_p(e.dest) { return false }
-    let rnd = [0u8; 6]
-    let _ = try { bloodswarm.native.fill_random(mut rnd[0..6])?; true } catch { _ => false }
-    let suffix = bloodswarm.metainfo.to_hex(rnd[0..6])
-    let staging = "${e.dest}/.bloodswarm-staging-${suffix}"
-    if !bloodswarm.native.mkdir_private(staging) { return false }
-    e.staging = staging.clone()
-    let n = e.t.files.len()
-    e.fds = Vec.filled(n, -1i32)
-    for fi in 0..n {
+priv fn parent_dir(path: str) -> str {
+    let b = std.bytes.of_str(path)
+    let last: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    for i in 0..b.len() {
+        if b[i] == '/' { last = i }
+    }
+    if last == 0xFFFF_FFFF_FFFF_FFFF { return "" }
+    std.text.from_utf8_lossy(b[0..last])
+}
+
+priv fn piece_actual_len(e: Engine, p: u64) -> u64 {
+    if p >= e.t.piece_count { return 0 }
+    if e.t.has_v1 {
+        let start = p * e.t.piece_length
+        if start + e.t.piece_length <= e.t.total_length { return e.t.piece_length }
+        if start >= e.t.total_length { return 0 }
+        return e.t.total_length - start
+    }
+    for fi in 0..e.t.files.len() {
+        let f = e.t.files[fi]
+        if f.is_pad || f.length == 0 { continue }
+        if p >= f.first_piece && p < f.first_piece + f.piece_count {
+            let local = p - f.first_piece
+            let off = local * e.t.piece_length
+            if off >= f.length { return 0 }
+            let rem = f.length - off
+            if rem < e.t.piece_length { return rem }
+            return e.t.piece_length
+        }
+    }
+    0
+}
+
+/// Find the pure-v2 file owning piece `p`; returns (found, file index, in-file offset, length).
+priv fn v2_piece_loc(e: Engine, p: u64) -> (bool, u64, u64, u64) {
+    for fi in 0..e.t.files.len() {
+        let f = e.t.files[fi]
+        if f.is_pad || f.length == 0 { continue }
+        if p >= f.first_piece && p < f.first_piece + f.piece_count {
+            let local = p - f.first_piece
+            let off = local * e.t.piece_length
+            if off >= f.length { return (false, 0, 0, 0) }
+            let rem = f.length - off
+            let len = if rem < e.t.piece_length { rem } else { e.t.piece_length }
+            return (true, fi, off, len)
+        }
+    }
+    (false, 0, 0, 0)
+}
+
+priv fn blocks_for_len(len: u64) -> u64 {
+    (len + bloodswarm.peer.BLOCK_SIZE - 1) / bloodswarm.peer.BLOCK_SIZE
+}
+
+priv fn peer_has(peer: Peer, p: u64) -> bool {
+    bloodswarm.peer.bf_has(peer.bitfield, p)
+}
+
+/// Read a piece's bytes from persistent staged files. Returns false if any byte
+/// is missing (short read).
+priv fn read_piece_from_staged(e: Engine, p: u64, mut buf: Vec<u8>) -> bool needs { bloodswarm.native.NetSys } {
+    let plen = piece_actual_len(e, p)
+    if buf.len() != plen || plen == 0 { return false }
+    if e.t.has_v1 {
+        let start = p * e.t.piece_length
+        let end = start + plen
+        for fi in 0..e.t.files.len() {
+            if e.fds[fi] < 0 { continue }
+            let f = e.t.files[fi]
+            let f_start = f.offset
+            let f_end = f.offset + f.length
+            let ov_start = if start > f_start { start } else { f_start }
+            let ov_end = if end < f_end { end } else { f_end }
+            if ov_end > ov_start {
+                let src = ov_start - start
+                let dst = ov_start - f_start
+                let n = ov_end - ov_start
+                if !bloodswarm.native.fs_pread_all(e.fds[fi], mut buf[src..src + n], dst) { return false }
+            }
+        }
+        return true
+    }
+    let (found, fi, foff, plen2) = v2_piece_loc(e, p)
+    if !found || e.fds[fi] < 0 || plen2 != plen { return false }
+    bloodswarm.native.fs_pread_all(e.fds[fi], mut buf[0..plen], foff)
+}
+
+priv fn piece_write(mut e: Engine, p: u64, buf: [u8]) -> bool needs { bloodswarm.native.NetSys } {
+    if e.t.has_v1 {
+        let start = p * e.t.piece_length
+        let end = start + buf.len()
+        for fi in 0..e.t.files.len() {
+            if e.fds[fi] < 0 { continue }
+            let f = e.t.files[fi]
+            let f_start = f.offset
+            let f_end = f.offset + f.length
+            let ov_start = if start > f_start { start } else { f_start }
+            let ov_end = if end < f_end { end } else { f_end }
+            if ov_end > ov_start {
+                let src = (ov_start - start)
+                let dst = (ov_start - f_start)
+                let n = ov_end - ov_start
+                if !bloodswarm.native.fs_pwrite_all(e.fds[fi], buf[src..src + n], dst) { return false }
+            }
+        }
+        return true
+    }
+    let (found, fi, foff, _len) = v2_piece_loc(e, p)
+    if !found || e.fds[fi] < 0 || buf.len() > piece_actual_len(e, p) { return false }
+    bloodswarm.native.fs_pwrite_all(e.fds[fi], buf, foff)
+}
+
+/// Create or reopen the deterministic partial directory and staged files, then
+/// recheck every byte of existing staged data against piece hashes before
+/// trusting any of it. Existing final destination files are refused first.
+priv fn setup_staging(mut e: Engine) -> bool needs { std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys, bloodswarm.native.CryptoSys } {
+    if e.dest.len() == 0 || e.dest.len() > 3000 { e.fatal = "invalid download destination"; return false }
+    if !bloodswarm.native.mkdir_p(e.dest) { e.fatal = "could not create download destination"; return false }
+    // Refuse to overwrite anything unrelated before creating any state.
+    for fi in 0..e.t.files.len() {
         let f = e.t.files[fi]
         if f.is_pad || !e.selected_flags[fi] { continue }
         let final_path = "${e.dest}/${f.path}"
-        let exists = try { let _ = std.sys.Fs.lstat(final_path)?; true } catch { _ => false }
-        if exists { e.fatal = "destination file already exists: ${f.path}"; return false }
+        if path_exists(final_path) {
+            e.fatal = "destination file already exists: ${f.path}"
+            return false
+        }
+    }
+    // Deterministic per-torrent partial directory so restart/resume finds the
+    // verified pieces from an earlier run (including after SIGKILL/power loss).
+    let suffix = bloodswarm.metainfo.to_hex(e.info_hash[0..8])
+    let staging = "${e.dest}/.bloodswarm-partial-${suffix}"
+    if !bloodswarm.native.mkdir_private(staging) && !bloodswarm.native.mkdir_p(staging) {
+        e.fatal = "could not create partial staging directory"
+        return false
+    }
+    let _ = bloodswarm.native.chmod_private(staging)
+    e.staging = staging.clone()
+    let n = e.t.files.len()
+    e.fds = Vec.filled(n, -1i32)
+    // Also remove a legacy pre-v0.3 random staging dir for this run is not touched:
+    // it belongs to no active verified state and may contain unrelated data.
+    for fi in 0..n {
+        let f = e.t.files[fi]
+        if f.is_pad || !e.selected_flags[fi] { continue }
         let sp = "${staging}/${f.path}"
         let parent = parent_dir(sp)
-        if parent.len() > 0 && !bloodswarm.native.mkdir_p(parent) { e.fatal = "could not create staging directory"; return false }
-        let fd = bloodswarm.native.fs_creat(sp)
-        if fd < 0 { e.fatal = "could not create staging file"; return false }
+        if parent.len() > 0 && !bloodswarm.native.mkdir_p(parent) { e.fatal = "could not create partial directory"; return false }
+        let fd = bloodswarm.native.fs_open_rw_create(sp)
+        if fd < 0 { e.fatal = "could not open partial file"; return false }
         if !bloodswarm.native.fs_ftruncate(fd, f.length) {
             bloodswarm.native.close_fd(fd)
-            e.fatal = "could not size staging file"
+            e.fatal = "could not size partial file"
             return false
         }
         e.fds[fi] = fd
     }
+    // Recheck all selected pieces present in the partial files.
+    let mut_verified: u64 = 0
+    let mut_bytes: u64 = 0
+    let pn = e.pieces.len()
+    for p in 0..pn {
+        if !e.pieces[p].selected { continue }
+        let plen = piece_actual_len(e, p)
+        if plen == 0 { continue }
+        let buf = Vec.filled(plen, 0u8)
+        let mut_read_ok = false
+        if read_piece_from_staged(e, p, mut buf) {
+            if bloodswarm.metainfo.verify_piece(e.t, p, buf.view_of()) { mut_read_ok = true }
+        }
+        if mut_read_ok {
+            e.pieces[p].have = true
+            e.pieces[p].got = e.pieces[p].blocks
+            e.piece_map[p] = 1
+            mut_verified += 1
+            mut_bytes += plen
+        } else {
+            e.piece_map[p] = 2
+        }
+    }
+    e.report.pieces_verified = mut_verified
+    e.report.verified_bytes = mut_bytes
+    e.report.resumed_pieces = mut_verified
+    e.report.resumed_bytes = mut_bytes
     true
 }
 
-priv fn parent_dir(path: str) -> str {
-    let b = std.bytes.of_str(path)
-    let mut_last: u64 = 0xFFFF_FFFF_FFFF_FFFF
-    for i in 0..b.len() {
-        if b[i] == '/' { mut_last = i }
-    }
-    if mut_last == 0xFFFF_FFFF_FFFF_FFFF { return "" }
-    std.text.from_utf8_lossy(b[0..mut_last])
-}
-
-priv fn cleanup_staging(mut e: Engine) needs { bloodswarm.native.NetSys } {
+/// Remove staged files and the partial directory. Called only after every
+/// selected file was finalized into its destination.
+priv fn remove_partial(mut e: Engine) needs { bloodswarm.native.NetSys } {
     if e.staging.len() == 0 { return }
     for fi in 0..e.fds.len() {
         if e.fds[fi] >= 0 {
@@ -335,7 +606,6 @@ priv fn cleanup_staging(mut e: Engine) needs { bloodswarm.native.NetSys } {
             e.fds[fi] = -1
         }
     }
-    // Remove staged files, then empty directories from deepest to shallowest.
     for fi in 0..e.t.files.len() {
         let f = e.t.files[fi]
         if f.is_pad || !e.selected_flags[fi] { continue }
@@ -359,11 +629,27 @@ priv fn cleanup_staging(mut e: Engine) needs { bloodswarm.native.NetSys } {
     e.staging = ""
 }
 
+/// Close every peer socket immediately without sending anything. Used when
+/// tunnel protection is lost or a fatal local error requires fail-closed stop.
+priv fn close_peers_immediate(mut e: Engine) needs { bloodswarm.native.NetSys } {
+    for i in 0..e.peers.len() {
+        if e.peers[i].fd >= 0 {
+            bloodswarm.native.close_fd(e.peers[i].fd)
+            e.peers[i].fd = -1
+        }
+        e.peers[i].active = false
+    }
+    e.reqs = []
+}
+
+/// Finalize verified staged files into the destination without overwriting any
+/// existing file. Uses link(2) (EEXIST on collision) followed by unlink of the
+/// staged name, then removes the partial directory.
 priv fn finalize_staging(mut e: Engine) -> bool needs { std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys } {
     for fi in 0..e.t.files.len() {
         if e.fds[fi] >= 0 {
             if !bloodswarm.native.fs_fsync(e.fds[fi]) {
-                e.fatal = "fsync failed on a staged file"
+                e.fatal = "fsync failed on a partial file"
                 return false
             }
             bloodswarm.native.close_fd(e.fds[fi])
@@ -381,62 +667,19 @@ priv fn finalize_staging(mut e: Engine) -> bool needs { std.sys.Env, std.sys.Fs,
             e.fatal = "could not create destination directory"
             return false
         }
-        if !bloodswarm.native.rename_path(sp, final_path) {
-            e.fatal = "could not finalize a downloaded file"
+        if path_exists(final_path) {
+            e.fatal = "destination file already exists: ${f.path}"
             return false
         }
+        if !bloodswarm.native.fs_link_noreplace(sp, final_path) {
+            e.fatal = "could not finalize a downloaded file without overwriting"
+            return false
+        }
+        let _ = bloodswarm.native.unlink_path(sp)
         moved += 1
         e.report.files_written = moved
     }
-    // Remove now-empty staging directories.
-    for fi in 0..e.t.files.len() {
-        let f = e.t.files[fi]
-        if f.is_pad || !e.selected_flags[fi] { continue }
-        let b = std.bytes.of_str(f.path)
-        let mut_i = b.len()
-        while mut_i > 0 {
-            if b[mut_i - 1] == '/' {
-                let sub = std.text.from_utf8_lossy(b[0..mut_i - 1])
-                let _ = bloodswarm.native.rmdir_path("${e.staging}/${sub}")
-            }
-            mut_i -= 1
-        }
-    }
-    let _ = bloodswarm.native.rmdir_path(e.staging)
-    e.staging = ""
-    true
-}
-
-priv fn piece_actual_len(e: Engine, p: u64) -> u64 {
-    let start = p * e.t.piece_length
-    if start + e.t.piece_length <= e.t.total_length { e.t.piece_length } else { e.t.total_length - start }
-}
-
-priv fn blocks_for_len(len: u64) -> u64 {
-    (len + bloodswarm.peer.BLOCK_SIZE - 1) / bloodswarm.peer.BLOCK_SIZE
-}
-
-priv fn peer_has(peer: Peer, p: u64) -> bool {
-    bloodswarm.peer.bf_has(peer.bitfield, p)
-}
-
-priv fn piece_write(mut e: Engine, p: u64, buf: [u8]) -> bool needs { bloodswarm.native.NetSys } {
-    let start = p * e.t.piece_length
-    let end = start + buf.len()
-    for fi in 0..e.t.files.len() {
-        if e.fds[fi] < 0 { continue }
-        let f = e.t.files[fi]
-        let f_start = f.offset
-        let f_end = f.offset + f.length
-        let ov_start = if start > f_start { start } else { f_start }
-        let ov_end = if end < f_end { end } else { f_end }
-        if ov_end > ov_start {
-            let src = (ov_start - start)
-            let dst = (ov_start - f_start)
-            let n = ov_end - ov_start
-            if !bloodswarm.native.fs_pwrite_all(e.fds[fi], buf[src..src + n], dst) { return false }
-        }
-    }
+    remove_partial(mut e)
     true
 }
 
@@ -476,7 +719,6 @@ priv fn release_peer_inflight(mut e: Engine, peer_idx: u64) {
 }
 
 priv fn release_piece_other_reqs(mut e: Engine, p: u64, keep_peer: u64) needs { bloodswarm.native.NetSys } {
-    // After a verified piece, cancel duplicate endgame requests on other peers.
     let kept: Vec<Req> = []
     for i in 0..e.reqs.len() {
         let r = e.reqs[i]
@@ -485,9 +727,7 @@ priv fn release_piece_other_reqs(mut e: Engine, p: u64, keep_peer: u64) needs { 
                 let pi = e.peers[r.peer]
                 if pi.active {
                     let pl = bloodswarm.peer.build_request(p.to_u32(), r.begin.to_u32(), r.len.to_u32())
-                    if send_control(pi.fd, bloodswarm.peer.MSG_CANCEL, pl.view_of()) {
-                        e.report.control_msgs_sent += 1
-                    }
+                    let _ = send_control(mut e, pi.fd, bloodswarm.peer.MSG_CANCEL, pl.view_of())
                     if e.peers[r.peer].in_flight > 0 { e.peers[r.peer].in_flight -= 1 }
                 }
             }
@@ -533,6 +773,7 @@ priv fn accept_block(mut e: Engine, peer_idx: u64, pd: bloodswarm.peer.PieceData
     for k in 0..len { e.pieces[p].buffer[begin + k] = pd.data[k] }
     e.pieces[p].block_state[bi] = 2
     e.pieces[p].got += 1
+    if p < e.piece_map.len() { e.piece_map[p] = 2 }
     e.report.downloaded_bytes += len
     if peer_idx < e.peers.len() {
         e.peers[peer_idx].bytes_down += len
@@ -540,33 +781,122 @@ priv fn accept_block(mut e: Engine, peer_idx: u64, pd: bloodswarm.peer.PieceData
         if e.peers[peer_idx].pipeline < 64 { e.peers[peer_idx].pipeline += 1 }
     }
     if e.pieces[p].got < e.pieces[p].blocks { return }
-    // Piece complete: verify against metainfo hashes.
-    let good = bloodswarm.metainfo.verify_piece(e.t, p, e.pieces[p].buffer.view_of())
-    if good {
-        if !piece_write(mut e, p, e.pieces[p].buffer.view_of()) {
-            e.fatal = "disk write failed while storing a verified piece"
-            return
-        }
+    // Piece complete: queue for bounded background verification and disk write.
+    e.verify_queue.push(p)
+}
+
+priv fn apply_verify_result(mut e: Engine, out: VerifyOut) needs { bloodswarm.native.NetSys } {
+    let p = out.p
+    if p >= e.pieces.len() { return }
+    if e.pieces[p].have { return }
+    if out.good && out.write_ok {
         e.pieces[p].have = true
         e.pieces[p].buffer = []
+        if p < e.piece_map.len() { e.piece_map[p] = 1 }
         e.report.pieces_verified += 1
-        e.report.verified_bytes += plen
-        release_piece_other_reqs(mut e, p, peer_idx)
+        e.report.verified_bytes += piece_actual_len(e, p)
+        release_piece_other_reqs(mut e, p, 0xFFFF_FFFF_FFFF_FFFF)
+    } else if out.good && !out.write_ok {
+        e.fatal = "disk write failed while storing a verified piece"
     } else {
-        // Discard and retry; never write unverified bytes to a final file.
+        // Verification failed: discard and retry; unverified bytes are never trusted.
         e.pieces[p].got = 0
         e.pieces[p].buffer = []
         for bi2 in 0..e.pieces[p].block_state.len() { e.pieces[p].block_state[bi2] = 0 }
         e.pieces[p].attempts += 1
-        if peer_idx < e.peers.len() { e.peers[peer_idx].timeouts += 1 }
-        if e.pieces[p].attempts > 20 {
-            e.pieces[p].blocked_out = true
+        if p < e.piece_map.len() { e.piece_map[p] = 2 }
+        if e.pieces[p].attempts > 20 { e.pieces[p].blocked_out = true }
+    }
+}
+
+priv fn start_verify_tasks(mut e: Engine, mut pool: VerifyPool) needs { std.sys.Threads, bloodswarm.native.CryptoSys, bloodswarm.native.NetSys } {
+    while pool.tasks.len() < 3 && e.verify_queue.len() > 0 {
+        let p = e.verify_queue[0]
+        let rest: Vec<u64> = []
+        for i in 1..e.verify_queue.len() { rest.push(e.verify_queue[i]) }
+        e.verify_queue = rest
+        if p >= e.pieces.len() || e.pieces[p].have || e.pieces[p].buffer.len() == 0 { continue }
+        let plen = piece_actual_len(e, p)
+        let buf = e.pieces[p].buffer.clone()
+        e.pieces[p].buffer = []
+        let job = VerifyJob { t: e.t.clone(), p, plen, buf, fds: e.fds.clone() }
+        let spawned = std.sys.Thread.spawn(move job, { move j => verify_and_write(j) })
+        match move spawned {
+            .Ok(h) => {
+                pool.tasks.push_linear(VerifyTask { p, h: .Some(h) })
+                e.verify_active += 1
+            }
+            .Err(err) => {
+                let j = err.arg
+                let out = verify_and_write(move j)
+                apply_verify_result(mut e, out)
+            }
         }
     }
 }
 
+priv fn poll_verify_tasks(mut e: Engine, mut pool: VerifyPool) needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys } {
+    let old = move pool.tasks
+    let kept = Vec.new_linear<VerifyTask>()
+    let done: Vec<VerifyOut> = []
+    for tk in move old {
+        let VerifyTask { p, h } = move tk
+        match move h {
+            .Some(handle) => {
+                if std.sys.Thread.is_finished(handle) {
+                    done.push(std.sys.Thread.join(move handle))
+                } else {
+                    kept.push_linear(VerifyTask { p, h: .Some(handle) })
+                }
+            }
+            .None => {}
+        }
+    }
+    pool.tasks = kept
+    for i in 0..done.len() {
+        if e.verify_active > 0 { e.verify_active -= 1 }
+        apply_verify_result(mut e, done[i])
+    }
+}
+
+/// Join every background verification/write and flush queued complete pieces before
+/// leaving the engine, so verified bytes are preserved and no writer uses a closed fd.
+priv fn settle_verify_tasks(mut e: Engine, move pool: VerifyPool) needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys } {
+    let VerifyPool { tasks } = move pool
+    let old = tasks
+    e.verify_active = 0
+    let done: Vec<VerifyOut> = []
+    for tk in move old {
+        let VerifyTask { p: _tp, h } = move tk
+        match move h {
+            .Some(handle) => {
+                done.push(std.sys.Thread.join(move handle))
+            }
+            .None => {}
+        }
+    }
+    for i in 0..done.len() {
+        apply_verify_result(mut e, done[i])
+    }
+    if e.fatal.len() == 0 {
+        let queued = e.verify_queue.clone()
+        e.verify_queue = []
+        for i in 0..queued.len() {
+            let p = queued[i]
+            if p >= e.pieces.len() || e.pieces[p].have || e.pieces[p].buffer.len() == 0 { continue }
+            let plen = piece_actual_len(e, p)
+            let buf = e.pieces[p].buffer.clone()
+            e.pieces[p].buffer = []
+            let job = VerifyJob { t: e.t.clone(), p, plen, buf, fds: e.fds.clone() }
+            let out = verify_and_write(move job)
+            apply_verify_result(mut e, out)
+        }
+    } else {
+        e.verify_queue = []
+    }
+}
+
 priv fn handle_frame(mut e: Engine, peer_idx: u64, id: i32, payload: [u8]) needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys } {
-    let peer_fd = e.peers[peer_idx].fd
     if id == bloodswarm.peer.MSG_CHOKE {
         e.peers[peer_idx].choking = true
         release_peer_inflight(mut e, peer_idx)
@@ -601,7 +931,6 @@ priv fn handle_frame(mut e: Engine, peer_idx: u64, id: i32, payload: [u8]) needs
     } else {
         // CHOKE/UNCHOKE/INTERESTED/NOT_INTERESTED/CANCEL and unknown IDs carry no download data.
     }
-    let _ = peer_fd
 }
 
 priv fn drain_peer(mut e: Engine, peer_idx: u64, now: u64) needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys } {
@@ -614,46 +943,59 @@ priv fn drain_peer(mut e: Engine, peer_idx: u64, now: u64) needs { bloodswarm.na
         let chunk: Vec<u8> = []
         let n = bloodswarm.native.recv_some(fd, 65_536, 0, mut chunk)
         if n == 0 {
-            kill_peer(mut e, peer_idx)
-            return
+            // Closed connection; kill_peer is idempotent and releases requests.
+            if !bloodswarm.native.wait_fd(fd, bloodswarm.native.POLLIN, 0) { kill_peer(mut e, peer_idx); return }
+            mut_reading = false
+            break
         }
+        e.peers[peer_idx].last_rx_ms = now
         for i in 0..n { e.peers[peer_idx].rx.push(chunk[i]) }
         if n < 65_536 { mut_reading = false }
     }
-    if e.peers[peer_idx].rx.len() > 4_000_000 {
+    if e.peers[peer_idx].rx.len() - e.peers[peer_idx].rx_pos > 4_000_000 {
         kill_peer(mut e, peer_idx)
         return
     }
     loop {
         if !e.peers[peer_idx].active { break }
-        if e.peers[peer_idx].rx.len() < 4 { break }
-        let len = bloodswarm.peer.read_be32(e.peers[peer_idx].rx.view_of(), 0).to_u64()
+        let pos = e.peers[peer_idx].rx_pos
+        let total = e.peers[peer_idx].rx.len()
+        if total - pos < 4 { break }
+        let len = bloodswarm.peer.read_be32(e.peers[peer_idx].rx.view_of(), pos).to_u64()
         if len == 0 {
-            let rest: Vec<u8> = []
-            for i in 4..e.peers[peer_idx].rx.len() { rest.push(e.peers[peer_idx].rx[i]) }
-            e.peers[peer_idx].rx = rest
+            e.peers[peer_idx].rx_pos = pos + 4
             continue
         }
         if len > bloodswarm.peer.MAX_MESSAGE {
             kill_peer(mut e, peer_idx)
             return
         }
-        if e.peers[peer_idx].rx.len() < 4 + len { break }
-        let id = e.peers[peer_idx].rx[4].to_i32()
+        if total - pos < 4 + len { break }
+        let id = e.peers[peer_idx].rx[pos + 4].to_i32()
         let payload: Vec<u8> = []
-        for i in 5..4 + len { payload.push(e.peers[peer_idx].rx[i]) }
-        let rest: Vec<u8> = []
-        for i in 4 + len..e.peers[peer_idx].rx.len() { rest.push(e.peers[peer_idx].rx[i]) }
-        e.peers[peer_idx].rx = rest
+        for i in pos + 5..pos + 4 + len { payload.push(e.peers[peer_idx].rx[i]) }
+        e.peers[peer_idx].rx_pos = pos + 4 + len
         handle_frame(mut e, peer_idx, id, payload.view_of())
         if e.fatal.len() > 0 { return }
         if !e.peers[peer_idx].active { break }
-        let _ = now
+    }
+    if e.peers[peer_idx].active {
+        let pos = e.peers[peer_idx].rx_pos
+        if pos == e.peers[peer_idx].rx.len() {
+            e.peers[peer_idx].rx = []
+            e.peers[peer_idx].rx_pos = 0
+        } else if pos >= 131_072 {
+            let rest: Vec<u8> = []
+            for i in pos..e.peers[peer_idx].rx.len() { rest.push(e.peers[peer_idx].rx[i]) }
+            e.peers[peer_idx].rx = rest
+            e.peers[peer_idx].rx_pos = 0
+        }
     }
 }
 
 priv fn check_timeouts(mut e: Engine, now: u64) needs { bloodswarm.native.NetSys } {
     let kept: Vec<Req> = []
+    let kill_flags: Vec<bool> = Vec.filled(e.peers.len(), false)
     for i in 0..e.reqs.len() {
         let r = e.reqs[i]
         if r.deadline <= now {
@@ -661,16 +1003,11 @@ priv fn check_timeouts(mut e: Engine, now: u64) needs { bloodswarm.native.NetSys
             let pi = r.peer
             if pi < e.peers.len() && e.peers[pi].active {
                 let pl = bloodswarm.peer.build_request(p.to_u32(), r.begin.to_u32(), r.len.to_u32())
-                if send_control(e.peers[pi].fd, bloodswarm.peer.MSG_CANCEL, pl.view_of()) {
-                    e.report.control_msgs_sent += 1
-                }
+                let _ = send_control(mut e, e.peers[pi].fd, bloodswarm.peer.MSG_CANCEL, pl.view_of())
                 if e.peers[pi].in_flight > 0 { e.peers[pi].in_flight -= 1 }
                 e.peers[pi].timeouts += 1
                 if e.peers[pi].pipeline > 4 { e.peers[pi].pipeline = e.peers[pi].pipeline / 2 }
-                if e.peers[pi].timeouts >= 4 {
-                    kill_peer(mut e, pi)
-                    continue
-                }
+                if e.peers[pi].timeouts >= 4 { kill_flags[pi] = true }
             }
             if p < e.pieces.len() && !e.pieces[p].have {
                 let bi = r.begin / bloodswarm.peer.BLOCK_SIZE
@@ -683,28 +1020,38 @@ priv fn check_timeouts(mut e: Engine, now: u64) needs { bloodswarm.native.NetSys
         }
     }
     e.reqs = kept
+    // Deferred: kill_peer mutates e.reqs (release_peer_inflight), so it must not
+    // run while the loop above indexes e.reqs.
+    for i in 0..kill_flags.len() {
+        if kill_flags[i] && i < e.peers.len() && e.peers[i].active {
+            kill_peer(mut e, i)
+        }
+    }
 }
 
 priv fn pick_block(e: Engine, peer_idx: u64) -> (bool, u64, u64, u64) {
     let peer = e.peers[peer_idx]
     let best_p: u64 = 0xFFFF_FFFF_FFFF_FFFF
     let best_avail: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let mut_best_prio: u8 = 0
     for p in 0..e.pieces.len() {
         let ps = e.pieces[p]
         if !ps.selected || ps.have || ps.blocked_out { continue }
         if !peer_has(peer, p) { continue }
-        // Rarest-first availability among connected peers.
+        let prio: u8 = if p < e.piece_prio.len() { e.piece_prio[p] } else { 2u8 }
+        if prio < mut_best_prio { continue }
+        // Within a priority band, pick the rarest piece among connected peers.
         let mut_avail: u64 = 0
         for k in 0..e.peers.len() {
             if e.peers[k].active && peer_has(e.peers[k], p) { mut_avail += 1 }
         }
-        if mut_avail < best_avail {
-            // Find a free block on this piece.
+        if prio > mut_best_prio || mut_avail < best_avail {
             let mut_has_free = false
             for bi in 0..ps.block_state.len() {
                 if ps.block_state[bi] == 0 { mut_has_free = true; break }
             }
             if mut_has_free {
+                mut_best_prio = prio
                 best_avail = mut_avail
                 best_p = p
             }
@@ -725,6 +1072,18 @@ priv fn pick_block(e: Engine, peer_idx: u64) -> (bool, u64, u64, u64) {
 
 priv fn schedule_peer(mut e: Engine, peer_idx: u64, now: u64) needs { bloodswarm.native.NetSys } {
     if !e.peers[peer_idx].active || e.peers[peer_idx].choking { return }
+    // Backpressure: stop issuing new requests while verification/write slots are full.
+    if e.verify_active + e.verify_queue.len() >= 6 { return }
+    // Bound the adaptive pipeline by the peer's measured throughput so a slow
+    // link does not queue more blocks than can arrive within the 7 s request
+    // deadline (which would time out healthy slow peers).
+    let elapsed_ms = if now > e.peers[peer_idx].start_ms { now - e.peers[peer_idx].start_ms } else { 1 }
+    let peer_bps = e.peers[peer_idx].bytes_down * 1000 / elapsed_ms
+    if peer_bps > 0 {
+        let cap = peer_bps * 5 / (bloodswarm.peer.BLOCK_SIZE * 1000)
+        let capped = if cap < 4 { 4 } else if cap > 64 { 64 } else { cap }
+        if e.peers[peer_idx].pipeline > capped { e.peers[peer_idx].pipeline = capped }
+    }
     let mut_again = true
     while mut_again {
         if !e.peers[peer_idx].active { break }
@@ -734,14 +1093,7 @@ priv fn schedule_peer(mut e: Engine, peer_idx: u64, now: u64) needs { bloodswarm
         if !ok { break }
         let payload = bloodswarm.peer.build_request(p.to_u32(), begin.to_u32(), len.to_u32())
         let fd = e.peers[peer_idx].fd
-        let sent = false
-        if !bloodswarm.peer.is_forbidden_download_msg(bloodswarm.peer.MSG_REQUEST) {
-            sent = try {
-                bloodswarm.peer.send_download_msg(fd, bloodswarm.peer.MSG_REQUEST, payload.view_of())?
-                e.report.control_msgs_sent += 1
-                true
-            } catch { _ => false }
-        }
+        let sent = send_control(mut e, fd, bloodswarm.peer.MSG_REQUEST, payload.view_of())
         if !sent {
             kill_peer(mut e, peer_idx)
             break
@@ -750,15 +1102,14 @@ priv fn schedule_peer(mut e: Engine, peer_idx: u64, now: u64) needs { bloodswarm
         e.pieces[p].block_state[bi] = 1
         e.peers[peer_idx].in_flight += 1
         e.reqs.push(Req { piece: p, begin, len, peer: peer_idx, deadline: now + 7000 })
-        let _ = mut_again
         mut_again = true
     }
 }
 
-priv fn connect_peer(mut e: Engine, addr: bloodswarm.tracker.PeerAddr) -> (bool, Peer, str) needs { bloodswarm.native.NetSys } {
+priv fn connect_peer(mut e: Engine, addr: bloodswarm.tracker.PeerAddr, now: u64) -> (bool, Peer, str) needs { bloodswarm.native.NetSys } {
     let p = Peer {}
     if !endpoint_allowed(addr.ip, e.test_mode) { return (false, p, "endpoint rejected by route policy") }
-    let fd = try { bloodswarm.native.tcp_socket()? } catch { _ => return (false, p, "socket failed") }
+    let fd = try { bloodswarm.native.tcp_socket_audited(mut e.audit)? } catch { _ => return (false, p, "socket failed") }
     if !bloodswarm.native.try_bind_device(fd, e.device) {
         bloodswarm.native.close_fd(fd)
         return (false, p, "SO_BINDTODEVICE failed; no fallback to the default route")
@@ -775,23 +1126,19 @@ priv fn connect_peer(mut e: Engine, addr: bloodswarm.tracker.PeerAddr) -> (bool,
         bloodswarm.native.close_fd(fd)
         return (false, p, "TCP connect failed")
     }
-    try { bloodswarm.peer.send_handshake(fd, e.info_hash, e.peer_id)? } catch { _ => { bloodswarm.native.close_fd(fd); return (false, p, "handshake send failed") } }
+    try { bloodswarm.peer.send_handshake_accounted(fd, e.info_hash, e.peer_id, mut e.ws)? } catch { _ => { bloodswarm.native.close_fd(fd); return (false, p, "handshake send failed") } }
     let hs = try { bloodswarm.peer.recv_handshake(fd, 8000)? } catch { _ => { bloodswarm.native.close_fd(fd); return (false, p, "handshake receive failed") } }
     if !same20(hs.info_hash, e.info_hash) {
         bloodswarm.native.close_fd(fd)
         return (false, p, "peer info hash mismatch")
     }
     let empty: Vec<u8> = []
-    let ok_i = try {
-        bloodswarm.peer.send_download_msg(fd, bloodswarm.peer.MSG_INTERESTED, empty.view_of())?
-        e.report.control_msgs_sent += 1
-        true
-    } catch { _ => false }
+    let ok_i = send_control(mut e, fd, bloodswarm.peer.MSG_INTERESTED, empty.view_of())
     if !ok_i {
         bloodswarm.native.close_fd(fd)
         return (false, p, "interested send failed")
     }
-    let np = Peer { fd, ip: addr.ip, port: addr.port, active: true, choking: true, pipeline: 8 }
+    let np = Peer { fd, ip: addr.ip, port: addr.port, active: true, choking: true, pipeline: 8, start_ms: now, last_rx_ms: now }
     (true, np, "")
 }
 
@@ -799,10 +1146,10 @@ priv fn add_candidate(mut e: Engine, addr: bloodswarm.tracker.PeerAddr) {
     if addr.port == 0 { return }
     if !endpoint_allowed(addr.ip, e.test_mode) { return }
     for i in 0..e.candidates.len() {
-        if e.candidates[i].port == addr.port && e.candidates[i].ip[0] == addr.ip[0] && e.candidates[i].ip[1] == addr.ip[1] && e.candidates[i].ip[2] == addr.ip[2] && e.candidates[i].ip[3] == addr.ip[3] { return }
+        if e.candidates[i].port == addr.port && ip_eq(e.candidates[i].ip, addr.ip) { return }
     }
     for i in 0..e.peers.len() {
-        if e.peers[i].port == addr.port && e.peers[i].ip[0] == addr.ip[0] && e.peers[i].ip[1] == addr.ip[1] && e.peers[i].ip[2] == addr.ip[2] && e.peers[i].ip[3] == addr.ip[3] { return }
+        if e.peers[i].port == addr.port && ip_eq(e.peers[i].ip, addr.ip) { return }
     }
     e.candidates.push(addr.clone())
 }
@@ -815,71 +1162,347 @@ priv fn active_peer_count(e: Engine) -> u64 {
     n
 }
 
-priv fn try_next_candidate(mut e: Engine) needs { bloodswarm.native.NetSys } {
-    while active_peer_count(e) < e.max_peers && e.next_candidate < e.candidates.len() {
+/// Start nonblocking TCP connects to several candidates at once (bounded by the
+/// peer limit), then advance all in-flight connects/handshakes from the event
+/// loop so one slow or unreachable peer cannot block the others.
+priv fn try_next_candidate(mut e: Engine, now: u64) needs { bloodswarm.native.NetSys } {
+    pump_pending(mut e, now)
+    let attempts: u64 = 0
+    while active_peer_count(e) + e.pending.len() < e.max_peers && e.next_candidate < e.candidates.len() && attempts < 8 {
         let addr = e.candidates[e.next_candidate]
         e.next_candidate += 1
-        // Skip if already connected to this endpoint.
+        attempts += 1
         let mut_dup = false
         for i in 0..e.peers.len() {
-            if e.peers[i].active && e.peers[i].port == addr.port && e.peers[i].ip[0] == addr.ip[0] && e.peers[i].ip[1] == addr.ip[1] && e.peers[i].ip[2] == addr.ip[2] && e.peers[i].ip[3] == addr.ip[3] { mut_dup = true }
+            if e.peers[i].active && e.peers[i].port == addr.port && ip_eq(e.peers[i].ip, addr.ip) { mut_dup = true }
+        }
+        for i in 0..e.pending.len() {
+            if e.pending[i].port == addr.port && ip_eq(e.pending[i].ip, addr.ip) { mut_dup = true }
         }
         if mut_dup { continue }
-        let (ok, peer, err) = connect_peer(mut e, addr)
-        if ok {
-            e.peers.push(peer)
-            e.report.peers_connected += 1
-            return
-        } else {
-            let _ = err
+        if !endpoint_allowed(addr.ip, e.test_mode) { e.report.peers_failed += 1; continue }
+        let fd = try { bloodswarm.native.tcp_socket_nonblock_audited(mut e.audit)? } catch { _ => -1 }
+        if fd < 0 { e.report.peers_failed += 1; continue }
+        if !bloodswarm.native.try_bind_device(fd, e.device) {
+            bloodswarm.native.close_fd(fd)
             e.report.peers_failed += 1
+            continue
         }
+        let bound = try { bloodswarm.native.bind_addr(fd, bloodswarm.native.sockaddr_v4(e.local_ip, 0))?; true } catch { _ => false }
+        if !bound {
+            bloodswarm.native.close_fd(fd)
+            e.report.peers_failed += 1
+            continue
+        }
+        bloodswarm.native.set_tcp_syncnt(fd, 3)
+        bloodswarm.native.set_nodelay(fd)
+        let mut_in_progress = false
+        let mut_connect_failed = false
+        try {
+            bloodswarm.native.connect_addr(fd, bloodswarm.native.sockaddr_v4(addr.ip, addr.port))?
+        } catch {
+            std.os.Errno { code } => {
+                if code == 115 { mut_in_progress = true } else { mut_connect_failed = true }
+            },
+        }
+        if mut_connect_failed {
+            bloodswarm.native.close_fd(fd)
+            e.report.peers_failed += 1
+            continue
+        }
+        let _ = mut_in_progress
+        e.pending.push(PendingConn { fd, ip: addr.ip, port: addr.port, phase: 0u8, buf: [], start_ms: now })
     }
 }
 
-priv fn announce_once(mut e: Engine, trackers: Vec<str>, downloaded: u64, left: u64, event: str) -> (bool, Vec<bloodswarm.tracker.PeerAddr>) needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Process, std.sys.Fs } {
-    let peers: Vec<bloodswarm.tracker.PeerAddr> = []
-    let any_ok = false
-    for i in 0..trackers.len() {
-        if i >= 8 { break }
-        let r = bloodswarm.tracker.announce(trackers[i], e.info_hash, e.peer_id, downloaded, left, event, e.allow_http, e.test_mode, e.device, e.local_ip)
-        if r.ok {
-            e.report.trackers_announced += 1
-            any_ok = true
-            for k in 0..r.peers.len() { peers.push(r.peers[k].clone()) }
-            if peers.len() > 0 && event != "completed" { return (true, peers) }
+priv fn pump_pending(mut e: Engine, now: u64) needs { bloodswarm.native.NetSys } {
+    if e.pending.len() == 0 { return }
+    let old = e.pending.clone()
+    e.pending = []
+    let next: Vec<PendingConn> = []
+    for i in 0..old.len() {
+        let fd = old[i].fd
+        let ip = old[i].ip
+        let port = old[i].port
+        let mut_phase = old[i].phase
+        let mut_buf = old[i].buf.clone()
+        let started = old[i].start_ms
+        let mut_drop = false
+        let mut_finish = false
+        if now - started > 8000 {
+            mut_drop = true
+        } else if mut_phase == 0u8 {
+            let rev = bloodswarm.native.poll_events(fd, bloodswarm.native.POLLOUT, 0)
+            if (rev & (bloodswarm.native.POLLERR | bloodswarm.native.POLLHUP)) != 0 {
+                mut_drop = true
+            } else if (rev & bloodswarm.native.POLLOUT) != 0 {
+                let sent = try { bloodswarm.peer.send_handshake_accounted(fd, e.info_hash, e.peer_id, mut e.ws)?; true } catch { _ => false }
+                if sent { mut_phase = 1u8 } else { mut_drop = true }
+            }
         } else {
-            e.report.tracker_errors += 1
+            if mut_buf.len() < 68 {
+                let rev = bloodswarm.native.poll_events(fd, bloodswarm.native.POLLIN, 0)
+                if (rev & (bloodswarm.native.POLLIN | bloodswarm.native.POLLHUP | bloodswarm.native.POLLERR)) != 0 {
+                    if mut_buf.len() < 68 {
+                        let n = bloodswarm.native.recv_some(fd, 68 - mut_buf.len(), 0, mut mut_buf)
+                        if n == 0 && (rev & (bloodswarm.native.POLLHUP | bloodswarm.native.POLLERR)) != 0 { mut_drop = true }
+                    }
+                }
+            }
+            if !mut_drop && mut_buf.len() >= 68 {
+                let mut_hash_ok = true
+                let parsed = try { bloodswarm.peer.parse_handshake(mut_buf.view_of())?; true } catch { _ => false }
+                if !parsed {
+                    mut_drop = true
+                } else {
+                    let hs = bloodswarm.peer.parse_handshake(mut_buf.view_of()) ?? bloodswarm.peer.Handshake {}
+                    if !same20(hs.info_hash, e.info_hash) { mut_hash_ok = false }
+                    if !mut_hash_ok {
+                        mut_drop = true
+                    } else {
+                        let empty: Vec<u8> = []
+                        let ok_i = send_control(mut e, fd, bloodswarm.peer.MSG_INTERESTED, empty.view_of())
+                        if !ok_i { mut_drop = true } else { mut_finish = true }
+                    }
+                }
+            }
+        }
+        if mut_finish {
+            e.peers.push(Peer { fd, ip, port, active: true, choking: true, pipeline: 8, start_ms: now, last_rx_ms: now })
+            e.report.peers_connected += 1
+        } else if mut_drop {
+            bloodswarm.native.close_fd(fd)
+            e.report.peers_failed += 1
+        } else {
+            next.push(PendingConn { fd, ip, port, phase: mut_phase, buf: mut_buf, start_ms: started })
         }
     }
-    (any_ok, peers)
+    e.pending = next
 }
 
-priv fn run_loop(mut e: Engine) -> bool needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Clock } {
+priv fn push_tracker_line(mut e: Engine, line: str) {
+    if e.ann.lines.len() >= 8 {
+        let kept: Vec<str> = []
+        for i in 1..e.ann.lines.len() { kept.push(e.ann.lines[i].clone()) }
+        e.ann.lines = kept
+    }
+    e.ann.lines.push(line.clone())
+}
+
+/// Announce across tracker tiers in order. A tier fails over to its next
+/// tracker and then to the next tier when every tracker in a tier fails.
+/// Returns true when at least one tracker accepted the announce.
+priv fn announce_event(mut e: Engine, event: str, downloaded: u64, left: u64) -> (bool, Vec<bloodswarm.tracker.PeerAddr>) needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let peers: Vec<bloodswarm.tracker.PeerAddr> = []
+    let mut_ok = false
+    let mut_err = ""
+    let now = bloodswarm.native.now_ms()
+    for ti in 0..e.ann.tiers.len() {
+        if mut_ok { break }
+        let tier = e.ann.tiers[ti].clone()
+        for ui in 0..tier.len() {
+            if ui >= 16 { break }
+            let url = tier[ui].clone()
+            let r = bloodswarm.tracker.announce(url.clone(), e.info_hash, e.peer_id, downloaded, left, event.clone(), e.allow_http, e.test_mode, e.device.clone(), e.local_ip)
+            if r.ok {
+                mut_ok = true
+                e.report.trackers_announced += 1
+                let iv = if r.interval > 0 { r.interval } else { 1800 }
+                let secs = if r.min_interval > 0 && iv < r.min_interval { r.min_interval } else { iv }
+                e.ann.interval_ms = secs * 1000
+                e.ann.next_ms = now + e.ann.interval_ms
+                e.ann.last_ok = true
+                e.ann.active_tier = ti
+                let line = "${mask_tracker_url(url)}: ok (interval ${secs}s; peers ${r.peers.len()})"
+                e.ann.last_status = line.clone()
+                push_tracker_line(mut e, line.clone())
+                for k in 0..r.peers.len() { peers.push(r.peers[k].clone()) }
+                break
+            } else {
+                e.report.tracker_errors += 1
+                if mut_err.len() == 0 { mut_err = r.error.clone() }
+                let line = "${mask_tracker_url(url)}: failed (${one_line(r.error)})"
+                push_tracker_line(mut e, line)
+            }
+        }
+        if mut_ok && event != "completed" { break }
+    }
+    if !mut_ok {
+        e.ann.last_ok = false
+        e.ann.last_status = if mut_err.len() > 0 { "failed: ${one_line(mut_err)}" } else { "no tracker reachable" }
+        let wait_ms = if e.ann.interval_ms > 0 { e.ann.interval_ms } else { 15_000 }
+        e.ann.next_ms = now + wait_ms
+    }
+    e.report.tracker_status = e.ann.last_status.clone()
+    e.report.announce_interval_s = e.ann.interval_ms / 1000
+    (mut_ok, peers)
+}
+
+priv fn write_progress(mut e: Engine, force: bool) needs { std.sys.Fs, std.sys.Env, bloodswarm.native.NetSys, std.sys.Clock } {
+    if e.prog_path.len() == 0 { return }
+    let now = bloodswarm.native.now_ms()
+    if !force && now - e.last_progress_write_ms < 200 { return }
+    e.last_progress_write_ms = now
+    let out = std.bytes.Bytes.new()
+    out.push_str("state=${e.report.state}\n")
+    out.push_str("running=${if e.report.state == STATE_RUNNING { "1" } else { "0" }}\n")
+    out.push_str("info_hash=${e.report.info_hash}\n")
+    out.push_str("pieces_total=${e.report.pieces_total}\n")
+    out.push_str("pieces_selected=${e.report.pieces_selected}\n")
+    out.push_str("pieces_verified=${e.report.pieces_verified}\n")
+    out.push_str("total_download_bytes=${e.report.total_download_bytes}\n")
+    out.push_str("verified_bytes=${e.report.verified_bytes}\n")
+    out.push_str("downloaded_bytes=${e.report.downloaded_bytes}\n")
+    out.push_str("resumed_pieces=${e.report.resumed_pieces}\n")
+    out.push_str("resumed_bytes=${e.report.resumed_bytes}\n")
+    out.push_str("speed_bps=${e.cur_speed_bps}\n")
+    out.push_str("peak_speed_bps=${e.report.peak_speed_bps}\n")
+    out.push_str("avg_speed_bps=${e.report.avg_speed_bps}\n")
+    out.push_str("elapsed_ms=${if now > e.start_ms { now - e.start_ms } else { 0 }}\n")
+    out.push_str("sources_active=${active_peer_count(e)}\n")
+    out.push_str("sources_connected=${e.report.peers_connected}\n")
+    out.push_str("peers_failed=${e.report.peers_failed}\n")
+    out.push_str("slow_peers_replaced=${e.report.slow_peers_replaced}\n")
+    out.push_str("refused_requests=${e.report.refused_requests}\n")
+    out.push_str("file_payload_bytes_sent=${e.ws.file_payload_bytes}\n")
+    out.push_str("control_bytes_sent=${e.ws.control_bytes}\n")
+    out.push_str("control_msgs_sent=${e.ws.control_msgs_sent}\n")
+    out.push_str("piece_msgs_sent=${e.ws.piece_msgs_sent}\n")
+    out.push_str("forbidden_attempts=${e.ws.forbidden_attempts}\n")
+    out.push_str("listening_sockets=${e.audit.listeners_created}\n")
+    out.push_str("trackers_announced=${e.report.trackers_announced}\n")
+    out.push_str("tracker_errors=${e.report.tracker_errors}\n")
+    out.push_str("tracker_ok=${if e.ann.last_ok { "1" } else { "0" }}\n")
+    out.push_str("tracker_status=${one_line(e.ann.last_status)}\n")
+    out.push_str("completed_reported=${if e.report.completed_event_reported { "1" } else { "0" }}\n")
+    out.push_str("protection_lost=${if e.protection_lost { "1" } else { "0" }}\n")
+    out.push_str("stalled=${if e.stalled { "1" } else { "0" }}\n")
+    out.push_str("resumable=${if e.report.resumable { "1" } else { "0" }}\n")
+    out.push_str("heartbeat_ms=${now}\n")
+    out.push_str("error=${one_line(if e.protection_err.len() > 0 { "VPN protection lost: ${e.protection_err}" } else { e.fatal.clone() })}\n")
+    out.push_str("piece_map=")
+    let hex = "0123456789abcdef"
+    let hb = std.bytes.of_str(hex)
+    for i in 0..e.piece_map.len() {
+        let v = e.piece_map[i]
+        out.push_byte(hb[(v & 0x0f).to_u64()])
+    }
+    out.push_str("\n")
+    for i in 0..e.ann.lines.len() {
+        out.push_str("tracker_line=${one_line(e.ann.lines[i])}\n")
+    }
+    let v = std.bytes.Bytes.into_vec(move out)
+    let _ = try { std.sys.Fs.write_atomic(e.prog_path.clone(), v.view_of())?; true } catch { _ => false }
+}
+
+priv fn check_cancel(e: Engine) -> bool needs { std.sys.Fs } {
+    if e.cancel_path.len() == 0 { return false }
+    path_exists(e.cancel_path)
+}
+
+/// Slow-peer replacement: if a peer has downloaded less than a quarter of the
+/// fastest peer after 8 seconds, close it so its in-flight blocks are rescheduled.
+priv fn replace_slow_peers(mut e: Engine, now: u64) needs { bloodswarm.native.NetSys } {
+    if active_peer_count(e) < 2 { return }
+    let mut_best: u64 = 0
+    for i in 0..e.peers.len() {
+        if e.peers[i].active && e.peers[i].bytes_down > mut_best { mut_best = e.peers[i].bytes_down }
+    }
+    if mut_best == 0 { return }
+    for i in 0..e.peers.len() {
+        if !e.peers[i].active || e.peers[i].slow_checked { continue }
+        if now - e.peers[i].start_ms < 8000 { continue }
+        e.peers[i].slow_checked = true
+        if e.peers[i].bytes_down * 4 < mut_best {
+            kill_peer(mut e, i)
+            e.report.slow_peers_replaced += 1
+        }
+    }
+}
+
+priv fn run_loop(mut e: Engine) -> bool needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Threads } {
     e.start_ms = bloodswarm.native.now_ms()
     e.last_sample_ms = e.start_ms
+    e.last_progress_ms = e.start_ms
+    e.last_bytes_seen = e.report.downloaded_bytes
+    e.last_slow_check_ms = e.start_ms
+    let pool = VerifyPool { tasks: Vec.new_linear<VerifyTask>() }
+    defer { settle_verify_tasks(mut e, move pool) }
     let needed = e.report.pieces_selected
     while e.report.pieces_verified < needed {
         if e.fatal.len() > 0 { return false }
         let now = bloodswarm.native.now_ms()
-        if now - e.start_ms > 300_000 {
+        if check_cancel(e) { e.cancelled = true; return false }
+        // Revalidate tunnel identity and route policy during the transfer.
+        if now - e.last_policy_check_ms >= 1000 {
+            e.last_policy_check_ms = now
+            let (pok, perr) = bloodswarm.policy.revalidate_tunnel(e.device, e.local_ip, e.tunnel_index)
+            if !pok {
+                e.protection_lost = true
+                e.protection_err = perr
+                return false
+            }
+        }
+        if e.max_duration_ms > 0 && now - e.start_ms > e.max_duration_ms {
             e.fatal = "download did not finish in time"
             return false
         }
+        // Inactivity detection: progress is any newly received byte. Healthy
+        // transfers with ongoing progress run without a total-time limit.
+        if e.report.downloaded_bytes != e.last_bytes_seen {
+            e.last_bytes_seen = e.report.downloaded_bytes
+            e.last_progress_ms = now
+        }
+        if e.inactivity_timeout_ms > 0 && now - e.last_progress_ms > e.inactivity_timeout_ms {
+            e.stalled = true
+            return false
+        }
+        // Periodic tracker re-announce, respecting the interval returned by the tracker.
+        if e.ann.tiers.len() > 0 && e.ann.next_ms > 0 && now >= e.ann.next_ms {
+            let left = if e.report.total_download_bytes > e.report.verified_bytes { e.report.total_download_bytes - e.report.verified_bytes } else { 0 }
+            let (tok, tpeers) = announce_event(mut e, "", e.report.verified_bytes, left)
+            let _ = tok
+            for i in 0..tpeers.len() { add_candidate(mut e, tpeers[i]) }
+        }
         // Recover dropped peers from remaining candidates.
-        try_next_candidate(mut e)
+        try_next_candidate(mut e, now)
         for i in 0..e.peers.len() {
             if e.peers[i].active { drain_peer(mut e, i, now) }
             if e.fatal.len() > 0 { return false }
         }
         check_timeouts(mut e, now)
+        poll_verify_tasks(mut e, mut pool)
+        if e.fatal.len() > 0 { return false }
+        start_verify_tasks(mut e, mut pool)
+        if e.fatal.len() > 0 { return false }
         if e.report.pieces_verified >= needed { break }
         for i in 0..e.peers.len() {
             if e.peers[i].active { schedule_peer(mut e, i, now) }
             if e.fatal.len() > 0 { return false }
         }
-        // If every peer is gone and no candidates remain, fail instead of hanging.
-        if active_peer_count(e) == 0 && e.next_candidate >= e.candidates.len() {
+        // Kill peers that have gone silent while others are still active.
+        for i in 0..e.peers.len() {
+            if e.peers[i].active && now - e.peers[i].last_rx_ms > 45_000 && e.peers[i].in_flight == 0 {
+                kill_peer(mut e, i)
+            }
+        }
+        if now - e.last_slow_check_ms >= 1000 {
+            e.last_slow_check_ms = now
+            replace_slow_peers(mut e, now)
+        }
+        // If every piece has repeatedly failed verification, stop with a clear error.
+        if e.report.pieces_verified < needed {
+            let mut_left: u64 = 0
+            for p in 0..e.pieces.len() {
+                if e.pieces[p].selected && !e.pieces[p].have && !e.pieces[p].blocked_out { mut_left += 1 }
+            }
+            if mut_left == 0 {
+                e.fatal = "piece verification failed repeatedly; verified pieces kept for resume"
+                return false
+            }
+        }
+        // If every peer is gone and no candidates remain and no tiers exist, fail.
+        if active_peer_count(e) == 0 && e.pending.len() == 0 && e.next_candidate >= e.candidates.len() && e.ann.tiers.len() == 0 {
             e.fatal = "no usable peers remain"
             return false
         }
@@ -888,9 +1511,16 @@ priv fn run_loop(mut e: Engine) -> bool needs { bloodswarm.native.NetSys, bloods
         if elapsed_sample >= 250 {
             let delta = e.report.downloaded_bytes - e.sample_bytes
             let bps = delta * 1000 / elapsed_sample
+            e.cur_speed_bps = bps
             if bps > e.report.peak_speed_bps { e.report.peak_speed_bps = bps }
             e.sample_bytes = e.report.downloaded_bytes
             e.last_sample_ms = now
+            let el = if now > e.start_ms { now - e.start_ms } else { 1 }
+            e.report.avg_speed_bps = e.report.downloaded_bytes * 1000 / el
+            e.report.elapsed_ms = el
+            e.report.state = STATE_RUNNING
+            e.report.tracker_status = e.ann.last_status.clone()
+            write_progress(mut e, false)
         }
         std.time.sleep(std.time.millis(2))
     }
@@ -898,11 +1528,16 @@ priv fn run_loop(mut e: Engine) -> bool needs { bloodswarm.native.NetSys, bloods
 }
 
 priv fn shutdown_peers(mut e: Engine) needs { bloodswarm.native.NetSys } {
+    for i in 0..e.pending.len() {
+        bloodswarm.native.close_fd(e.pending[i].fd)
+        e.pending[i].fd = -1
+    }
+    e.pending = []
     let empty: Vec<u8> = []
     for i in 0..e.peers.len() {
         if e.peers[i].active {
             // Protocol shutdown notification: no further interest in data.
-            let _ = try { bloodswarm.peer.send_download_msg(e.peers[i].fd, bloodswarm.peer.MSG_NOT_INTERESTED, empty.view_of())?; e.report.control_msgs_sent += 1; true } catch { _ => false }
+            let _ = send_control(mut e, e.peers[i].fd, bloodswarm.peer.MSG_NOT_INTERESTED, empty.view_of())
             bloodswarm.native.close_fd(e.peers[i].fd)
             e.peers[i].fd = -1
             e.peers[i].active = false
@@ -914,7 +1549,27 @@ priv fn shutdown_peers(mut e: Engine) needs { bloodswarm.native.NetSys } {
     e.reqs = []
 }
 
-pub fn download(cfg: Config) -> Report needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn finalize_report(mut e: Engine, end_ms: u64) {
+    let elapsed = if end_ms > e.start_ms { end_ms - e.start_ms } else { 1 }
+    e.report.elapsed_ms = elapsed
+    e.report.avg_speed_bps = e.report.downloaded_bytes * 1000 / elapsed
+    let tail_delta = e.report.downloaded_bytes - e.sample_bytes
+    let tail_ms = if end_ms > e.last_sample_ms { end_ms - e.last_sample_ms } else { 1 }
+    let tail_bps = tail_delta * 1000 / tail_ms
+    if tail_bps > e.report.peak_speed_bps { e.report.peak_speed_bps = tail_bps }
+    // Measured runtime counters from the wire serialization boundary and socket audit.
+    e.report.payload_sent_bytes = e.ws.file_payload_bytes
+    e.report.piece_msgs_sent = e.ws.piece_msgs_sent
+    e.report.control_bytes_sent = e.ws.control_bytes
+    e.report.control_msgs_sent = e.ws.control_msgs_sent
+    e.report.forbidden_attempts = e.ws.forbidden_attempts
+    e.report.listening_sockets = e.audit.listeners_created
+    e.report.tracker_status = e.ann.last_status.clone()
+    e.report.announce_interval_s = e.ann.interval_ms / 1000
+    e.report.stopped_cleanly = true
+}
+
+pub fn download(cfg: Config) -> Report needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
     let rep = Report {}
     let mut_e = Engine {}
     mut_e.t = cfg.torrent.clone()
@@ -922,6 +1577,10 @@ pub fn download(cfg: Config) -> Report needs { bloodswarm.native.NetSys, bloodsw
     mut_e.max_peers = cfg.max_peers
     if mut_e.max_peers == 0 { mut_e.max_peers = 1 }
     if mut_e.max_peers > 64 { mut_e.max_peers = 64 }
+    mut_e.inactivity_timeout_ms = if cfg.inactivity_timeout_ms > 0 { cfg.inactivity_timeout_ms } else { 60_000 }
+    mut_e.max_duration_ms = cfg.max_duration_ms
+    mut_e.prog_path = cfg.progress_path.clone()
+    mut_e.cancel_path = cfg.cancel_path.clone()
 
     // Policy gate before any name lookup, tracker or socket.
     let (pol_ok, local_ip, pol_err) = parse_policy_ip(cfg)
@@ -931,37 +1590,53 @@ pub fn download(cfg: Config) -> Report needs { bloodswarm.native.NetSys, bloodsw
     }
     mut_e.local_ip = local_ip
     mut_e.device = cfg.policy.device.clone()
+    mut_e.tunnel_index = bloodswarm.native.interface_index(cfg.policy.device)
     mut_e.test_mode = cfg.policy.test_mode
     mut_e.allow_http = cfg.policy.allow_http
     mut_e.allow_private = cfg.policy.allow_private
     mut_e.dest = cfg.destination.clone()
 
-    // Download-only engine supports v1 and hybrid torrents through their v1 info hash.
-    if !mut_e.t.has_v1 {
-        let r = Report { state: STATE_BLOCKED, error: "pure BitTorrent v2 transfer is not enabled in this download-only alpha; hybrid torrents use the v1 piece layer" }
+    if !mut_e.t.has_v1 && !mut_e.t.has_v2 {
+        let r = Report { state: STATE_BLOCKED, error: "torrent has neither v1 nor v2 metadata" }
         return r
     }
     if !bloodswarm.metainfo.safe_rel_path(mut_e.t.name) && mut_e.t.files.len() == 1 {
         let r = Report { state: STATE_BLOCKED, error: "unsafe torrent name" }
         return r
     }
-    mut_e.info_hash = mut_e.t.info_hash_v1
+    if mut_e.t.has_v1 {
+        mut_e.info_hash = mut_e.t.info_hash_v1
+        mut_e.report.info_hash = bloodswarm.metainfo.to_hex(mut_e.t.info_hash_v1[0..20])
+    } else {
+        // Pure v2 peer handshakes and tracker announces use the first 20 bytes of
+        // the v2 info hash (BEP 52 truncated form).
+        for i in 0..20u64 { mut_e.info_hash[i] = mut_e.t.info_hash_v2[i] }
+        mut_e.report.info_hash = bloodswarm.metainfo.to_hex(mut_e.t.info_hash_v2[0..20])
+    }
     mut_e.peer_id = peer_id_random()
-    mut_e.report.info_hash = bloodswarm.metainfo.to_hex(mut_e.t.info_hash_v1[0..20])
     mut_e.report.pieces_total = mut_e.t.piece_count
 
     // File selection.
     let nfiles = mut_e.t.files.len()
     mut_e.selected_flags = Vec.filled(nfiles, false)
+    let mut_file_prio: Vec<u8> = []
     let mut_selected_count: u64 = 0
     let mut_nonpad_count: u64 = 0
     for fi in 0..nfiles {
         let f = mut_e.t.files[fi]
-        if f.is_pad { continue }
-        mut_nonpad_count += 1
-        let want = if cfg.selected.len() == nfiles { cfg.selected[fi] } else { true }
-        if want { mut_e.selected_flags[fi] = true; mut_selected_count += 1 }
+        let mut_prio: u8 = 2u8
+        let mut_want = if cfg.selected.len() == nfiles { cfg.selected[fi] } else { true }
+        if cfg.file_priority.len() == nfiles {
+            let rawp = cfg.file_priority[fi]
+            mut_want = rawp > 0
+            if rawp > 3 { mut_prio = 3u8 } else if rawp < 1 { mut_prio = 1u8 } else { mut_prio = rawp }
+        }
+        if f.is_pad { mut_want = false; mut_prio = 0u8 }
+        if mut_want { mut_e.selected_flags[fi] = true; mut_selected_count += 1 } else { mut_prio = 0u8 }
+        mut_file_prio.push(mut_prio)
+        if !f.is_pad { mut_nonpad_count += 1 }
     }
+    mut_e.piece_prio = Vec.filled(mut_e.t.piece_count, 0u8)
     if mut_selected_count == 0 {
         let r = Report { state: STATE_BLOCKED, error: "no files selected" }
         return r
@@ -969,29 +1644,64 @@ pub fn download(cfg: Config) -> Report needs { bloodswarm.native.NetSys, bloodsw
     mut_e.report.files_selected = mut_selected_count
     mut_e.report.selective = mut_selected_count < mut_nonpad_count
 
-    // Build selected piece map. A piece is needed when any selected file overlaps it.
+    // Build selected piece map. v1 pieces may span files; pure v2 pieces align
+    // to per-file piece ranges.
     let pieces_n = mut_e.t.piece_count
     let empty_pieces: Vec<Piece> = []
     for _p in 0..pieces_n { empty_pieces.push(Piece {}) }
     mut_e.pieces = empty_pieces
+    mut_e.piece_map = Vec.filled(pieces_n, 0u8)
     for p in 0..pieces_n {
-        let pstart = p * mut_e.t.piece_length
-        let pend = pstart + piece_actual_len(mut_e, p)
         let mut_needed = false
-        for fi in 0..nfiles {
-            if !mut_e.selected_flags[fi] { continue }
-            let f = mut_e.t.files[fi]
-            let fstart = f.offset
-            let fend = f.offset + f.length
-            if f.length > 0 && fstart < pend && fend > pstart { mut_needed = true; break }
+        if mut_e.t.has_v1 {
+            let pstart = p * mut_e.t.piece_length
+            let pend = pstart + piece_actual_len(mut_e, p)
+            for fi in 0..nfiles {
+                if !mut_e.selected_flags[fi] { continue }
+                let f = mut_e.t.files[fi]
+                let fstart = f.offset
+                let fend = f.offset + f.length
+                if f.length > 0 && fstart < pend && fend > pstart { mut_needed = true; break }
+            }
+        } else {
+            for fi in 0..nfiles {
+                if !mut_e.selected_flags[fi] { continue }
+                let f = mut_e.t.files[fi]
+                if f.is_pad || f.length == 0 { continue }
+                if p >= f.first_piece && p < f.first_piece + f.piece_count { mut_needed = true; break }
+            }
         }
         mut_e.pieces[p].selected = mut_needed
         if mut_needed {
+            let mut_pp: u8 = 1u8
+            if mut_e.t.has_v1 {
+                let pstart = p * mut_e.t.piece_length
+                let pend = pstart + piece_actual_len(mut_e, p)
+                for fi in 0..nfiles {
+                    if !mut_e.selected_flags[fi] || fi >= mut_file_prio.len() { continue }
+                    let f = mut_e.t.files[fi]
+                    if f.length > 0 && f.offset < pend && f.offset + f.length > pstart {
+                        if mut_file_prio[fi] > mut_pp { mut_pp = mut_file_prio[fi] }
+                    }
+                }
+            } else {
+                for fi in 0..nfiles {
+                    if !mut_e.selected_flags[fi] || fi >= mut_file_prio.len() { continue }
+                    let f = mut_e.t.files[fi]
+                    if f.is_pad || f.length == 0 { continue }
+                    if p >= f.first_piece && p < f.first_piece + f.piece_count {
+                        if mut_file_prio[fi] > mut_pp { mut_pp = mut_file_prio[fi] }
+                    }
+                }
+            }
+            if p < mut_e.piece_prio.len() { mut_e.piece_prio[p] = mut_pp }
             mut_e.report.pieces_selected += 1
-            mut_e.report.total_download_bytes += piece_actual_len(mut_e, p)
-            let nb = blocks_for_len(piece_actual_len(mut_e, p))
+            let plen = piece_actual_len(mut_e, p)
+            mut_e.report.total_download_bytes += plen
+            let nb = blocks_for_len(plen)
             mut_e.pieces[p].blocks = nb
             mut_e.pieces[p].block_state = Vec.filled(nb, 0u8)
+            mut_e.piece_map[p] = 2
         }
     }
     if mut_e.report.pieces_selected == 0 {
@@ -1000,72 +1710,128 @@ pub fn download(cfg: Config) -> Report needs { bloodswarm.native.NetSys, bloodsw
         return mut_e.report
     }
 
-    // Trackers and extra peers.
+    // Trackers and tiers.
     let trackers: Vec<str> = if cfg.trackers.len() > 0 { cfg.trackers.clone() } else { mut_e.t.trackers.clone() }
-    for i in 0..cfg.extra_peers.len() { add_candidate(mut mut_e, cfg.extra_peers[i]) }
-    let initial_left = mut_e.report.total_download_bytes
-    let (tr_ok, tr_peers) = announce_once(mut mut_e, trackers.clone(), 0, initial_left, "started")
-    for i in 0..tr_peers.len() { add_candidate(mut mut_e, tr_peers[i]) }
-    let _ = tr_ok
-    if mut_e.candidates.len() == 0 {
-        mut_e.report.state = STATE_FAILED
-        mut_e.report.error = if mut_e.report.tracker_errors > 0 { "tracker announce failed or returned no usable peers on the bound route" } else { "no usable peers for this download" }
-        mut_e.report.stopped_cleanly = true
-        return mut_e.report
+    if cfg.tracker_tiers.len() > 0 {
+        mut_e.ann.tiers = cfg.tracker_tiers.clone()
+    } else if mut_e.t.tracker_tiers.len() > 0 {
+        mut_e.ann.tiers = mut_e.t.tracker_tiers.clone()
+    } else if trackers.len() > 0 {
+        let one: Vec<Vec<str>> = []
+        one.push(trackers.clone())
+        mut_e.ann.tiers = one
     }
 
-    // Staging files.
+    // Staging + resume recheck happens before any network contact. Existing final
+    // files are refused without announcing to any tracker or peer.
+    mut_e.start_ms = bloodswarm.native.now_ms()
     if !setup_staging(mut mut_e) {
         mut_e.report.state = STATE_FAILED
-        if mut_e.report.error.len() == 0 { mut_e.report.error = mut_e.fatal.clone() }
-        cleanup_staging(mut mut_e)
+        mut_e.report.error = if mut_e.fatal.len() > 0 { mut_e.fatal.clone() } else { "could not prepare partial files" }
+        mut_e.report.resumable = false
+        finalize_report(mut mut_e, bloodswarm.native.now_ms())
+        write_progress(mut mut_e, true)
         return mut_e.report
+    }
+    for i in 0..cfg.extra_peers.len() { add_candidate(mut mut_e, cfg.extra_peers[i]) }
+
+    // If every selected piece already verified from the partial files, finalize
+    // locally without contacting any peer.
+    let mut_already_complete = mut_e.report.pieces_verified == mut_e.report.pieces_selected
+    let mut_started_ok = true
+    if mut_already_complete {
+        // Announce completed only after finalizing files.
+    } else {
+        let initial_left = if mut_e.report.total_download_bytes > mut_e.report.verified_bytes { mut_e.report.total_download_bytes - mut_e.report.verified_bytes } else { 0 }
+        let (tr_ok, tr_peers) = announce_event(mut mut_e, "started", mut_e.report.verified_bytes, initial_left)
+        mut_started_ok = tr_ok
+        for i in 0..tr_peers.len() { add_candidate(mut mut_e, tr_peers[i]) }
+        if mut_e.candidates.len() == 0 {
+            mut_e.report.state = STATE_FAILED
+            mut_e.report.error = if mut_e.report.tracker_errors > 0 { "tracker announce failed or returned no usable peers on the bound route" } else { "no usable peers for this download" }
+            mut_e.report.resumable = true
+            mut_e.report.stopped_cleanly = true
+            finalize_report(mut mut_e, bloodswarm.native.now_ms())
+            write_progress(mut mut_e, true)
+            return mut_e.report
+        }
+        mut_e.report.state = STATE_RUNNING
+        write_progress(mut mut_e, true)
+        // Connect the initial batch, then run the event loop.
+        let initial_now = bloodswarm.native.now_ms()
+        let target = if mut_e.candidates.len() < mut_e.max_peers { mut_e.candidates.len() } else { mut_e.max_peers }
+        while active_peer_count(mut_e) < target && mut_e.next_candidate < mut_e.candidates.len() {
+            try_next_candidate(mut mut_e, initial_now)
+        }
+        let mut_ok = run_loop(mut mut_e)
+        if !mut_ok {
+            if mut_e.protection_lost {
+                // Fail closed: close every socket immediately, send nothing further.
+                close_peers_immediate(mut mut_e)
+                mut_e.report.state = STATE_PROTECTION_LOST
+                mut_e.report.protection_lost = true
+                mut_e.report.resumable = true
+                mut_e.report.error = "VPN protection lost: ${mut_e.protection_err}; networking stopped. Verified pieces were kept; choose the tunnel again to resume."
+                finalize_report(mut mut_e, bloodswarm.native.now_ms())
+                write_progress(mut mut_e, true)
+                return mut_e.report
+            }
+            if mut_e.cancelled {
+                shutdown_peers(mut mut_e)
+                mut_e.report.state = STATE_PAUSED
+                mut_e.report.resumable = true
+                mut_e.report.error = "transfer paused; verified pieces kept for resume"
+                finalize_report(mut mut_e, bloodswarm.native.now_ms())
+                write_progress(mut mut_e, true)
+                return mut_e.report
+            }
+            if mut_e.stalled {
+                shutdown_peers(mut mut_e)
+                let secs = mut_e.inactivity_timeout_ms / 1000
+                mut_e.report.state = STATE_STALLED
+                mut_e.report.stalled = true
+                mut_e.report.resumable = true
+                mut_e.report.error = "download stalled: no progress for ${secs}s; verified pieces kept for resume"
+                finalize_report(mut mut_e, bloodswarm.native.now_ms())
+                write_progress(mut mut_e, true)
+                return mut_e.report
+            }
+            shutdown_peers(mut mut_e)
+            mut_e.report.state = STATE_FAILED
+            mut_e.report.error = if mut_e.fatal.len() > 0 { mut_e.fatal.clone() } else { "download failed" }
+            mut_e.report.resumable = true
+            finalize_report(mut mut_e, bloodswarm.native.now_ms())
+            write_progress(mut mut_e, true)
+            return mut_e.report
+        }
+        // Stop peer traffic before finalizing.
+        shutdown_peers(mut mut_e)
     }
 
-    // Connect the initial batch, then run the event loop.
-    let target = if mut_e.candidates.len() < mut_e.max_peers { mut_e.candidates.len() } else { mut_e.max_peers }
-    while active_peer_count(mut_e) < target && mut_e.next_candidate < mut_e.candidates.len() {
-        try_next_candidate(mut mut_e)
-    }
-    let mut_ok = run_loop(mut mut_e)
-    if !mut_ok {
-        shutdown_peers(mut mut_e)
-        cleanup_staging(mut mut_e)
-        mut_e.report.state = STATE_FAILED
-        mut_e.report.error = if mut_e.fatal.len() > 0 { mut_e.fatal.clone() } else { "download failed" }
-        mut_e.report.stopped_cleanly = true
-        return mut_e.report
-    }
-    // Completion protocol shutdown: stop peer interest and close connections.
-    shutdown_peers(mut mut_e)
-    // Required tracker report. uploaded is 0 because no upload ever occurs.
-    let final_downloaded = mut_e.report.downloaded_bytes
-    let (comp_ok, _ignored) = announce_once(mut mut_e, trackers.clone(), final_downloaded, 0, "completed")
-    mut_e.report.completed_event_reported = comp_ok
-    // Finalize files by rename after fsync.
+    // Finalize files successfully BEFORE reporting completion.
     if !finalize_staging(mut mut_e) {
-        cleanup_staging(mut mut_e)
         mut_e.report.state = STATE_FAILED
         mut_e.report.error = if mut_e.fatal.len() > 0 { mut_e.fatal.clone() } else { "finalize failed" }
+        mut_e.report.resumable = false
+        finalize_report(mut mut_e, bloodswarm.native.now_ms())
+        write_progress(mut mut_e, true)
         return mut_e.report
     }
-    let end_ms = bloodswarm.native.now_ms()
-    let elapsed = if end_ms > mut_e.start_ms { end_ms - mut_e.start_ms } else { 1 }
-    mut_e.report.elapsed_ms = elapsed
-    mut_e.report.avg_speed_bps = mut_e.report.downloaded_bytes * 1000 / elapsed
-    // Report final peak including the last sample interval.
-    let tail_delta = mut_e.report.downloaded_bytes - mut_e.sample_bytes
-    let tail_ms = if end_ms > mut_e.last_sample_ms { end_ms - mut_e.last_sample_ms } else { 1 }
-    let tail_bps = tail_delta * 1000 / tail_ms
-    if tail_bps > mut_e.report.peak_speed_bps { mut_e.report.peak_speed_bps = tail_bps }
-    mut_e.report.pieces_verified = mut_e.report.pieces_verified
-    mut_e.report.ok = mut_e.report.pieces_verified == mut_e.report.pieces_selected && mut_e.report.files_written == mut_e.report.files_selected
-    mut_e.report.state = if mut_e.report.ok { STATE_COMPLETED } else { STATE_FAILED }
-    if !mut_e.report.ok { mut_e.report.error = "final verification did not cover every selected piece" }
-    // Upload counters stay at actual measured values: no send path can increment payload.
-    mut_e.report.payload_sent_bytes = 0
-    mut_e.report.piece_msgs_sent = 0
-    mut_e.report.listening_sockets = 0
-    mut_e.report.stopped_cleanly = true
+    let mut_all_ok = mut_e.report.pieces_verified == mut_e.report.pieces_selected && mut_e.report.files_written == mut_e.report.files_selected
+    if mut_all_ok {
+        // Completion announce goes out only after all files are in place.
+        let (comp_ok, _ignored) = announce_event(mut mut_e, "completed", mut_e.report.verified_bytes, 0)
+        mut_e.report.completed_event_reported = comp_ok
+        mut_e.report.ok = true
+        mut_e.report.state = STATE_COMPLETED
+        mut_e.report.error = ""
+    } else {
+        mut_e.report.ok = false
+        mut_e.report.state = STATE_FAILED
+        mut_e.report.error = "final verification did not cover every selected piece"
+    }
+    mut_e.report.resumable = !mut_e.report.ok
+    finalize_report(mut mut_e, bloodswarm.native.now_ms())
+    write_progress(mut mut_e, true)
     mut_e.report
 }
