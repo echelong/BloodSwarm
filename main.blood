@@ -1,0 +1,1154 @@
+/// BloodSwarm — local-first KDE BitTorrent client (Blood Neon interface).
+namespace bloodswarm
+
+@derive(Copy, Eq) pub enum Screen { Main, Route, Vpn, Settings, Privacy, Magnet, MagnetReview }
+
+pub enum Msg {
+    Select(i64), Tab(u8), ToggleInspector, RunTest(bool), Open(Screen), Back,
+    PickInterface(u64), ClearInterface, ToggleUpload, ToggleSeed, ToggleSession,
+    PauseAll, PauseSelected, ResumeSelected, RemoveSelected, RecheckSelected,
+    SelectPiece(u64), LocateFile, AddTorrent, MagnetChanged(str), ReviewMagnet,
+    ConfirmMagnet, CancelMagnet, ClearHistory,
+}
+
+pub struct FileView { pub path: str = "", pub length: u64 = 0 }
+
+pub struct Job {
+    pub name: str = "",
+    pub info_hash: str = "",
+    pub state: u8 = 0,       // 0 stopped, 1 paused, 2 completed, 3 blocked/ready
+    pub kind: u8 = 0,        // 0 torrent, 1 local test, 2 magnet
+    pub size: u64 = 0,
+    pub pieces: u64 = 0,
+    pub verified: u64 = 0,
+    pub piece_length: u64 = 0,
+    pub files: Vec<FileView> = [],
+    pub trackers: Vec<str> = [],
+    pub is_private: bool = false,
+    pub has_v1: bool = false,
+    pub has_v2: bool = false,
+    pub persist_id: str = "",
+    pub selected_piece: i64 = -1,
+    pub selected_file: i64 = -1,
+    pub sha256: str = "",
+    pub detail: str = "",
+    pub local: bool = false,
+}
+
+pub struct State {
+    pub screen: Screen = .Main,
+    pub jobs: Vec<Job> = [],
+    pub selected: i64 = -1,
+    pub tab: u8 = 0,
+    pub inspector_open: bool = true,
+    pub route: u8 = 0,  // 0 offline, 1 blocked, 2 bound, 3 local test
+    pub route_device: str = "",
+    pub route_reason: str = "No permitted route. Choose a VPN tunnel or run the local test.",
+    pub route_changed: str = "App started offline. No network activity.",
+    pub interfaces: Vec<str> = [],
+    pub magnet_field: ui.TextField = ui.TextField {},
+    pub magnet_input: str = "",
+    pub pending_name: str = "",
+    pub pending_hash: str = "",
+    pub pending_trackers: Vec<str> = [],
+    pub settings: bloodswarm.storage.Settings = bloodswarm.storage.Settings {},
+    pub import_msg: str = "",
+    pub tested: bool = false,
+}
+
+priv fn magnet_msg(move ch: ui.FieldChange) -> Msg {
+    .MagnetChanged(ch.text.clone())
+}
+
+fn state_word(j: Job) -> str {
+    if j.kind == 1 { return "Completed (local test)" }
+    match j.state {
+        1 => "Paused",
+        2 => "Completed",
+        3 => "Blocked: no route",
+        _ => "Stopped",
+    }
+}
+
+fn route_word(r: u8) -> str {
+    match r {
+        3 => "Local test",
+        2 => "Bound",
+        1 => "Blocked",
+        _ => "Offline",
+    }
+}
+
+fn trim_line(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let start: u64 = 0
+    let end = b.len()
+    while start < end && (b[start] == ' ' || b[start] == '\n' || b[start] == '\r' || b[start] == '\t') { start += 1 }
+    while end > start && (b[end - 1] == ' ' || b[end - 1] == '\n' || b[end - 1] == '\r' || b[end - 1] == '\t') { end -= 1 }
+    std.text.from_utf8_lossy(b[start..end])
+}
+
+fn mask_tracker(url: str) -> str {
+    let b = std.bytes.of_str(url)
+    for i in 0..b.len() {
+        if b[i] == '?' {
+            return "${std.text.from_utf8_lossy(b[0..i])}?…"
+        }
+    }
+    url.clone()
+}
+
+fn pct_decode_path(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() {
+            let h = bloodswarm.metainfo.hex_val(b[i + 1])
+            let l = bloodswarm.metainfo.hex_val(b[i + 2])
+            if h >= 0 && l >= 0 {
+                out.push_byte(((h << 4) | l).to_u8())
+                i += 3
+            } else {
+                out.push_byte(b[i])
+                i += 1
+            }
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    let v = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+fn strip_file_uri(arg: str) -> str {
+    let b = std.bytes.of_str(arg)
+    let pre = std.bytes.of_str("file://")
+    if b.len() > 7 && b[0] == pre[0] && b[1] == pre[1] && b[2] == pre[2] && b[3] == pre[3] && b[4] == pre[4] && b[5] == pre[5] && b[6] == pre[6] {
+        let rest = std.text.from_utf8_lossy(b[7..b.len()])
+        return pct_decode_path(rest)
+    }
+    arg.clone()
+}
+
+// ---- System helpers (called only from service-providing roots) ----
+
+priv fn run_argv(program: str, move args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command { program: program.clone(), args, cwd: "", env: .None, stdout: .Capture, stderr: .Capture, timeout_ns: 5_000_000_000u64, raw_win_args: .None }
+    let out = try { std.sys.Process.run(cmd)? } catch { _ => return "" }
+    out.stdout
+}
+
+priv fn pick_torrent_path() -> str needs { std.sys.Process, std.sys.Env } {
+    let args: Vec<str> = []
+    args.push("--getopenfilename")
+    args.push(bloodswarm.storage.home_dir())
+    args.push("*.torrent|Torrent files")
+    trim_line(run_argv("kdialog", args))
+}
+
+priv fn interface_list() -> Vec<str> needs { std.sys.Process } {
+    let args: Vec<str> = []
+    args.push("-o")
+    args.push("link")
+    args.push("show")
+    args.push("up")
+    let out = run_argv("ip", args)
+    let b = std.bytes.of_str(out)
+    let names: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..b.len() + 1u64 {
+        if i == b.len() || b[i] == '\n' {
+            if i > start {
+                // Lines look like "2: enp34s0: <BROADCAST,...>".
+                let line = b[start..i]
+                let c1: u64 = 0xFFFF_FFFF_FFFF_FFFF
+                for k in 0..line.len() {
+                    if line[k] == ':' && c1 == 0xFFFF_FFFF_FFFF_FFFF { c1 = k }
+                }
+                if c1 != 0xFFFF_FFFF_FFFF_FFFF && c1 + 2 < line.len() {
+                    let s = c1 + 2
+                    let end_pos: u64 = line.len()
+                    for k in s..line.len() {
+                        if line[k] == ':' || line[k] == '@' || line[k] == ' ' { end_pos = k; break }
+                    }
+                    if end_pos > s && end_pos - s <= 15 {
+                        let nm = std.text.from_utf8_lossy(line[s..end_pos])
+                        if nm != "lo" {
+                            let dup_found = false
+                            for d in 0..names.len() { if names[d] == nm { dup_found = true } }
+                            if !dup_found { names.push(nm.clone()) }
+                        }
+                    }
+                }
+            }
+            start = i + 1
+        }
+    }
+    names
+}
+
+priv fn default_route_iface() -> str needs { std.sys.Fs } {
+    let txt = bloodswarm.storage.read_text_limited("/proc/net/route", 65_536)
+    let b = std.bytes.of_str(txt)
+    let start: u64 = 0
+    for i in 0..b.len() + 1u64 {
+        if i == b.len() || b[i] == '\n' {
+            if i > start {
+                let line = b[start..i]
+                // iface <ws> dest ...  with dest 00000000 meaning default route.
+                let p: u64 = 0
+                while p < line.len() && line[p] != ' ' && line[p] != '\t' { p += 1 }
+                let iface = std.text.from_utf8_lossy(line[0..p])
+                while p < line.len() && (line[p] == ' ' || line[p] == '\t') { p += 1 }
+                let ds = p
+                while p < line.len() && line[p] != ' ' && line[p] != '\t' { p += 1 }
+                let dest = std.text.from_utf8_lossy(line[ds..p])
+                if iface != "Iface" && dest == "00000000" && iface.len() > 0 { return iface }
+            }
+            start = i + 1
+        }
+    }
+    ""
+}
+
+priv fn parse_inet(out: str) -> (bool, [u8; 4]) {
+    let ip: [u8; 4] = [0, 0, 0, 0]
+    let b = std.bytes.of_str(out)
+    let tag = std.bytes.of_str(" inet ")
+    let at: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    for i in 0..b.len() + 1u64 {
+        if i + 6 <= b.len() && b[i] == tag[0] && b[i + 1] == tag[1] && b[i + 2] == tag[2] && b[i + 3] == tag[3] && b[i + 4] == tag[4] && b[i + 5] == tag[5] {
+            at = i + 6
+            break
+        }
+    }
+    if at == 0xFFFF_FFFF_FFFF_FFFF { return (false, ip) }
+    let oct: u64 = 0
+    let cur: u32 = 0
+    let digits: u32 = 0
+    let i = at
+    while i < b.len() {
+        let c = b[i]
+        if c >= '0' && c <= '9' {
+            cur = cur * 10 + (c - '0').to_u32()
+            digits += 1
+            if digits > 3 || cur > 255 { return (false, ip) }
+            i += 1
+        } else if c == '.' || c == '/' || c == ' ' {
+            if oct >= 4 || digits == 0 { return (false, ip) }
+            ip[oct] = cur.to_u8()
+            oct += 1
+            if c != '.' { break }
+            cur = 0
+            digits = 0
+            i += 1
+            if oct == 4 { break }
+        } else {
+            break
+        }
+    }
+    if oct != 4 { return (false, ip) }
+    (true, ip)
+}
+
+priv fn validate_interface(name: str) -> (bool, str) needs { std.sys.Process, std.sys.Fs, bloodswarm.native.NetSys } {
+    if name == "lo" { return (false, "Loopback is not a VPN tunnel.") }
+    let dr = default_route_iface()
+    if dr.len() > 0 && dr == name {
+        return (false, "${name} carries the default route. A tunnel route is required; the default route is never used.")
+    }
+    let args: Vec<str> = []
+    args.push("-4")
+    args.push("-o")
+    args.push("addr")
+    args.push("show")
+    args.push("dev")
+    args.push(name.clone())
+    let out = run_argv("ip", args)
+    let parsed = parse_inet(out)
+    if !parsed.0 {
+        return (false, "No IPv4 address on ${name}. IPv6 is blocked because it cannot be confined to the tunnel.")
+    }
+    let ip = parsed.1
+    let fd = try { bloodswarm.native.tcp_socket()? } catch { _ => { return (false, "Could not create a test socket.") } }
+    let bound = try { bloodswarm.native.bind_addr(fd, bloodswarm.native.sockaddr_v4(ip, 0))?; true } catch { _ => false }
+    if !bound {
+        bloodswarm.native.close_fd(fd)
+        return (false, "The kernel refused to bind a socket to ${name}.")
+    }
+    let la = try { bloodswarm.native.local_addr(fd)? } catch { _ => { bloodswarm.native.close_fd(fd); return (false, "Could not read back the bound address.") } }
+    bloodswarm.native.close_fd(fd)
+    let ok_ip = la.0 == 2u16 && la.2[0] == ip[0] && la.2[1] == ip[1] && la.2[2] == ip[2] && la.2[3] == ip[3]
+    if !ok_ip { return (false, "Bound address check failed for ${name}.") }
+    (true, "Bound: a test socket bound to ${name} (${ip[0]}.${ip[1]}.${ip[2]}.${ip[3]}). The public exit address is not proven.")
+}
+
+// ---- Jobs and persistence ----
+
+priv fn mask_trackers(t: bloodswarm.metainfo.Torrent) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..t.trackers.len() { out.push(mask_tracker(t.trackers[i])) }
+    out
+}
+
+priv fn job_from_torrent(t: bloodswarm.metainfo.Torrent, persist_id: str) -> Job {
+    let j = Job { name: t.name.clone(), persist_id: persist_id.clone(), kind: 0,
+        size: t.total_length, pieces: t.piece_count, piece_length: t.piece_length,
+        is_private: t.is_private, has_v1: t.has_v1, has_v2: t.has_v2 }
+    if t.has_v1 {
+        j.info_hash = bloodswarm.metainfo.to_hex(t.info_hash_v1[0..20])
+    } else {
+        j.info_hash = bloodswarm.metainfo.to_hex(t.info_hash_v2[0..20])
+    }
+    for i in 0..t.files.len() {
+        if !t.files[i].is_pad { j.files.push(FileView { path: t.files[i].path.clone(), length: t.files[i].length }) }
+    }
+    j.trackers = mask_trackers(t)
+    if t.is_private {
+        j.detail = "Private torrent (BEP 27). Public discovery is never used."
+    } else {
+        j.detail = "Offline library entry. Internet transfers require a bound tunnel route."
+    }
+    j
+}
+
+priv fn persist_id_for(t: bloodswarm.metainfo.Torrent) -> str {
+    if t.has_v1 { return bloodswarm.metainfo.to_hex(t.info_hash_v1[0..20]) }
+    bloodswarm.metainfo.to_hex(t.info_hash_v2[0..32])
+}
+
+priv fn sync_library(s: State) needs { std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys } {
+    if s.settings.session_only { return }
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.jobs.len() {
+        let j = s.jobs[i]
+        if j.persist_id.len() > 0 {
+            let pv = if j.state == 1 || j.state == 0 { "0" } else { "1" }
+            out.push_str("${j.persist_id}|${pv}\n")
+        }
+    }
+    let v = std.bytes.Bytes.into_vec(move out)
+    if v.len() == 0 {
+        let _ = bloodswarm.native.unlink_path(bloodswarm.storage.library_index_path())
+        return
+    }
+    let txt = std.text.from_utf8_lossy(v.view_of())
+    let _ = bloodswarm.storage.save_library_index(txt)
+}
+
+priv fn add_torrent_path(path: str, mut s: State) needs { std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys, bloodswarm.native.CryptoSys } {
+    let bytes = bloodswarm.storage.read_bytes_limited(path, 8 * 1024 * 1024)
+    if bytes.len() == 0 {
+        s.import_msg = "Could not read the selected .torrent file."
+        return
+    }
+    let parsed = try { bloodswarm.metainfo.parse(move bytes)? } catch { e => { s.import_msg = bloodswarm.metainfo.MetaError.text(e); return } }
+    let id = persist_id_for(parsed)
+    for i in 0..s.jobs.len() {
+        if s.jobs[i].persist_id == id && s.jobs[i].persist_id.len() > 0 {
+            s.import_msg = "This torrent is already in the library."
+            s.selected = i.to_i64()
+            return
+        }
+    }
+    let j = job_from_torrent(parsed, id.clone())
+    if !s.settings.session_only {
+        let bytes2 = bloodswarm.storage.read_bytes_limited(path, 8 * 1024 * 1024)
+        let stored = bloodswarm.storage.store_torrent(id, bytes2.view_of())
+        if !stored { s.import_msg = "Torrent added, but private state storage failed." }
+    }
+    s.jobs.push(j)
+    s.selected = (s.jobs.len() - 1).to_i64()
+    s.tab = 0
+    sync_library(s)
+}
+
+priv fn restore_library(mut s: State) needs { std.sys.Env, std.sys.Fs, bloodswarm.native.CryptoSys, bloodswarm.native.NetSys } {
+    if s.settings.session_only { return }
+    let txt = bloodswarm.storage.read_text_limited(bloodswarm.storage.library_index_path(), 1_048_576)
+    let b = std.bytes.of_str(txt)
+    let start: u64 = 0
+    for i in 0..b.len() + 1u64 {
+        if i == b.len() || b[i] == '\n' {
+            if i > start {
+                let line = std.text.from_utf8_lossy(b[start..i])
+                let lb = std.bytes.of_str(line)
+                let bar_pos: u64 = 0xFFFF_FFFF_FFFF_FFFF
+                for k in 0..lb.len() {
+                    if lb[k] == '|' && bar_pos == 0xFFFF_FFFF_FFFF_FFFF { bar_pos = k }
+                }
+                if bar_pos != 0xFFFF_FFFF_FFFF_FFFF && bar_pos > 0 && bar_pos <= 128 {
+                    let id = std.text.from_utf8_lossy(lb[0..bar_pos])
+                    let paused_s = std.text.from_utf8_lossy(lb[bar_pos + 1..lb.len()])
+                    let path = bloodswarm.storage.torrent_store_path(id)
+                    let raw = bloodswarm.storage.read_bytes_limited(path, 8 * 1024 * 1024)
+                    if raw.len() > 0 {
+                        let parsed = try { bloodswarm.metainfo.parse(move raw)? } catch { _ => continue }
+                        let j = job_from_torrent(parsed, id.clone())
+                        j.state = if paused_s == "1" { 1 } else { 0 }
+                        s.jobs.push(j)
+                    }
+                }
+            }
+            start = i + 1
+        }
+    }
+}
+
+priv fn env_text(name: str) -> str needs { std.sys.Env } {
+    try { std.os.env(name)? } catch { _ => "" }
+}
+
+priv fn display_path(p: str) -> str needs { std.sys.Env } {
+    let home = bloodswarm.storage.home_dir()
+    let pb = std.bytes.of_str(p)
+    let hb = std.bytes.of_str(home)
+    if hb.len() > 0 && pb.len() >= hb.len() {
+        let mut_ok = true
+        for i in 0..hb.len() {
+            if pb[i] != hb[i] { mut_ok = false }
+        }
+        if mut_ok {
+            return "~${std.text.from_utf8_lossy(pb[hb.len()..pb.len()])}"
+        }
+    }
+    p.clone()
+}
+
+priv fn run_local_test(mut s: State, hybrid: bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Threads, bloodswarm.native.NetSys, bloodswarm.native.CryptoSys } {
+    s.screen = .Main
+    s.route = 3
+    s.route_device = "socketpair (AF_UNIX, isolated)"
+    s.route_changed = "User started the local test"
+    s.route_reason = "Local test running: isolated peers, generated file, temporary destination."
+    let r = bloodswarm.localtest.run(hybrid)
+    s.tested = true
+    if r.ok {
+        let j = Job { name: bloodswarm.localtest.TEST_NAME, kind: 1, state: 2, size: r.bytes, pieces: r.pieces, verified: r.pieces, piece_length: bloodswarm.localtest.TEST_PIECE_LEN, sha256: r.sha256.clone(), local: true, detail: "Real transfer over a private socket pair. Download and upload verified; temporary destination cleaned up." }
+        let fv = FileView { path: bloodswarm.localtest.TEST_NAME, length: r.bytes }
+        j.files.push(fv)
+        j.info_hash = "local-test-session"
+        let tag: str = if r.hybrid { "Hybrid v1+v2" } else { "BitTorrent v1" }
+        s.jobs.push(j)
+        s.selected = (s.jobs.len() - 1).to_i64()
+        s.tab = 2
+        s.inspector_open = true
+        s.route_reason = "Local test session: ${r.pieces} pieces, ${r.bytes} bytes transferred both ways and verified (${tag}). No public announce, no listener, no outside access. Temporary destination cleaned up."
+        s.route_changed = "Local test session complete"
+    } else {
+        s.route = 1
+        s.route_reason = "Local test failed: ${r.detail}"
+        s.route_changed = "Local test failed"
+    }
+}
+
+// ---- Interface ----
+
+fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
+    let c_bg = ui.Color.srgb(9, 9, 13, 1.0)
+    let c_panel = ui.Color.srgb(17, 17, 23, 1.0)
+    let c_panel2 = ui.Color.srgb(24, 24, 32, 1.0)
+    let c_edge = ui.Color.srgb(42, 41, 51, 1.0)
+    let c_ivory = ui.Color.srgb(246, 244, 247, 1.0)
+    let c_muted = ui.Color.srgb(170, 167, 181, 1.0)
+    let c_crimson = ui.Color.srgb(255, 49, 87, 1.0)
+    let c_rose = ui.Color.srgb(255, 121, 148, 1.0)
+    let c_mint = ui.Color.srgb(84, 227, 189, 1.0)
+    let c_amber = ui.Color.srgb(246, 190, 98, 1.0)
+
+    let st_root = v.style(ui.Style { bg: .Some(c_bg), pad: ui.Insets.all(0.0) })
+    let st_rail = v.style(ui.Style { bg: .Some(c_panel), border_w: 1.0, border: .Some(c_edge), pad: ui.Insets.all(14.0) })
+    let st_main = v.style(ui.Style { pad: ui.Insets.all(16.0) })
+    let st_brand = v.style(ui.Style { color: .Some(c_ivory), font: ui.Font.sized(17.0, ui.FACE_BOLD) })
+    let st_tag = v.style(ui.Style { color: .Some(c_crimson), font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD) })
+    let st_title = v.style(ui.Style { color: .Some(c_ivory), font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) })
+    let st_h = v.style(ui.Style { color: .Some(c_ivory), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    let st_text = v.style(ui.Style { color: .Some(c_ivory), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let st_mono = v.style(ui.Style { color: .Some(c_muted), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+    let st_num = v.style(ui.Style { color: .Some(c_ivory), font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO) })
+    let st_mint = v.style(ui.Style { color: .Some(c_mint), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+    let st_amber = v.style(ui.Style { color: .Some(c_amber), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+    let st_card = v.style(ui.Style { bg: .Some(c_panel), border_w: 1.0, border: .Some(c_edge), radius: 10.0, pad: ui.Insets.all(14.0) })
+    let st_card2 = v.style(ui.Style { bg: .Some(c_panel2), border_w: 1.0, border: .Some(c_edge), radius: 8.0, pad: ui.Insets.all(10.0) })
+    let st_btn_primary = v.style(ui.Style { bg: .Some(c_crimson), hover_bg: .Some(c_rose), radius: 6.0, color: .Some(c_bg), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), pad: ui.Insets.all(8.0) })
+    let st_btn = v.style(ui.Style { bg: .Some(c_panel2), hover_bg: .Some(c_edge), border_w: 1.0, border: .Some(c_edge), radius: 6.0, color: .Some(c_ivory), font: ui.Font.sized(12.0, ui.FACE_MEDIUM), pad: ui.Insets.all(8.0) })
+    let st_btn_sel = v.style(ui.Style { bg: .Some(c_panel2), hover_bg: .Some(c_edge), border_w: 1.0, border: .Some(c_crimson), radius: 6.0, color: .Some(c_ivory), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), pad: ui.Insets.all(8.0) })
+    let st_tab = v.style(ui.Style { color: .Some(c_muted), font: ui.Font.sized(12.0, ui.FACE_MEDIUM), pad: ui.Insets.all(6.0) })
+    let st_tab_on = v.style(ui.Style { color: .Some(c_ivory), bg: .Some(c_panel2), radius: 6.0, font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), pad: ui.Insets.all(6.0) })
+    let st_row = v.style(ui.Style { bg: .Some(c_panel), border_w: 1.0, border: .Some(c_edge), radius: 8.0, pad: ui.Insets.all(8.0) })
+    let st_row_sel = v.style(ui.Style { bg: .Some(c_panel2), border_w: 1.0, border: .Some(c_crimson), radius: 8.0, pad: ui.Insets.all(8.0) })
+    let st_field = v.style(ui.Style { bg: .Some(c_panel2), border_w: 1.0, border: .Some(c_edge), radius: 6.0, color: .Some(c_ivory), font: ui.Font.sized(12.0, ui.FACE_MONO), pad: ui.Insets.all(8.0) })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: st_root }) { mut v =>
+        v.row("app", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, { mut v =>
+            // ---- Left navigation rail ----
+            v.col("rail", ui.Box { w: .Fixed { pt: 214.0 }, h: .Fill, gap: 10.0, style: st_rail }) { mut v =>
+                v.row("brand", ui.Box { gap: 8.0 }, { mut v =>
+                    v.canvas("mark", ui.Size { w: 26.0, h: 30.0 }, |mut c, _t| {
+                        let a = ui.canvas.Pt.new(13.0, 0.0)
+                        let b = ui.canvas.Pt.new(25.0, 12.0)
+                        let d = ui.canvas.Pt.new(13.0, 30.0)
+                        let e = ui.canvas.Pt.new(1.0, 12.0)
+                        let m = ui.canvas.Pt.new(13.0, 12.0)
+                        c.tri_solid(a, b, m, c_crimson, 0)
+                        c.tri_solid(b, d, m, c_rose, 0)
+                        c.tri_solid(d, e, m, c_crimson, 0)
+                        c.tri_solid(e, a, m, c_rose, 0)
+                    })
+                    v.col("brandtx", ui.Box { h: .Hug, gap: 0.0 }, { mut v =>
+                        v.text("bn", "BloodSwarm", st_brand)
+                        v.text("bs", "LOCAL-FIRST BITTorrent", st_tag)
+                    })
+                })
+                v.text("lsec", "LIBRARY", st_mono)
+                v.button_styled("nav-all", "All transfers  ${s.jobs.len()}", st_btn_sel, .Open(.Main))
+                let lt: u64 = 0
+                for i in 0..s.jobs.len() { if s.jobs[i].local { lt += 1 } }
+                v.button_styled("nav-lt", "Local test  ${lt}", st_btn, .Open(.Main))
+                v.text("tsec", "TAGS", st_mono)
+                v.text("tag-lt", "  Local test", st_muted)
+                v.text("tag-priv", "  Private", st_muted)
+                v.text("tag-hybrid", "  Hybrid v1+v2", st_muted)
+                v.spacer("gap1", ui.Sizing.fill(), ui.Sizing.fixed(8.0))
+                v.text("psec", "ROUTE", st_mono)
+                v.row("rrow", ui.Box { gap: 6.0, align: ui.Align.Center }, { mut v =>
+                    v.canvas("r-ic", ui.Size { w: 14.0, h: 14.0 }, |mut c, _t| {
+        let cc = if s.route == 3 || s.route == 2 { c_mint } else if s.route == 1 { c_amber } else { c_muted }
+        if s.route == 3 {
+            c.tri_solid(ui.canvas.Pt.new(1.0, 2.0), ui.canvas.Pt.new(6.0, 2.0), ui.canvas.Pt.new(6.0, 12.0), cc, 0)
+            c.tri_solid(ui.canvas.Pt.new(1.0, 12.0), ui.canvas.Pt.new(6.0, 12.0), ui.canvas.Pt.new(1.0, 2.0), cc, 0)
+            c.tri_solid(ui.canvas.Pt.new(8.0, 2.0), ui.canvas.Pt.new(13.0, 2.0), ui.canvas.Pt.new(13.0, 12.0), cc, 0)
+            c.tri_solid(ui.canvas.Pt.new(8.0, 12.0), ui.canvas.Pt.new(13.0, 12.0), ui.canvas.Pt.new(8.0, 2.0), cc, 0)
+        } else if s.route == 2 {
+            c.tri_solid(ui.canvas.Pt.new(7.0, 0.5), ui.canvas.Pt.new(13.5, 7.0), ui.canvas.Pt.new(7.0, 7.0), cc, 0)
+            c.tri_solid(ui.canvas.Pt.new(7.0, 0.5), ui.canvas.Pt.new(7.0, 7.0), ui.canvas.Pt.new(0.5, 7.0), cc, 0)
+            c.tri_solid(ui.canvas.Pt.new(0.5, 7.0), ui.canvas.Pt.new(7.0, 7.0), ui.canvas.Pt.new(7.0, 13.5), cc, 0)
+            c.tri_solid(ui.canvas.Pt.new(7.0, 13.5), ui.canvas.Pt.new(7.0, 7.0), ui.canvas.Pt.new(13.5, 7.0), cc, 0)
+        } else if s.route == 1 {
+            c.tri_solid(ui.canvas.Pt.new(2.0, 2.0), ui.canvas.Pt.new(12.0, 2.0), ui.canvas.Pt.new(12.0, 12.0), cc, 0)
+            c.tri_solid(ui.canvas.Pt.new(2.0, 2.0), ui.canvas.Pt.new(12.0, 12.0), ui.canvas.Pt.new(2.0, 12.0), cc, 0)
+        } else {
+            c.line(ui.canvas.Pt.new(2.0, 2.0), ui.canvas.Pt.new(12.0, 2.0), ui.canvas.StrokeStyle.plain(cc))
+            c.line(ui.canvas.Pt.new(12.0, 2.0), ui.canvas.Pt.new(12.0, 12.0), ui.canvas.StrokeStyle.plain(cc))
+            c.line(ui.canvas.Pt.new(12.0, 12.0), ui.canvas.Pt.new(2.0, 12.0), ui.canvas.StrokeStyle.plain(cc))
+            c.line(ui.canvas.Pt.new(2.0, 12.0), ui.canvas.Pt.new(2.0, 2.0), ui.canvas.StrokeStyle.plain(cc))
+        }
+    })
+                    v.button_styled("route-btn", route_word(s.route), st_btn, .Open(.Route))
+                })
+                v.text("route-sub", if s.route == 3 { "isolated session" } else if s.route == 2 { "bind validated" } else if s.route == 1 { "see route panel" } else { "no network activity" }, st_mono)
+                v.button_styled("nav-vpn", "Choose VPN", st_btn, .Open(.Vpn))
+                v.button_styled("nav-settings", "Settings", st_btn, .Open(.Settings))
+                v.button_styled("nav-privacy", "Privacy", st_btn, .Open(.Privacy))
+            }
+            // ---- Main column ----
+            v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: st_main }) { mut v =>
+                // Toolbar
+                v.row("toolbar", ui.Box { w: .Fill, gap: 8.0, align: ui.Align.Center }, { mut v =>
+                    v.button_styled("tb-add", "Add .torrent", st_btn_primary, .AddTorrent)
+                    v.button_styled("tb-magnet", "Paste magnet", st_btn, .Open(.Magnet))
+                    v.button_styled("tb-test", "Run local test", st_btn, .RunTest(false))
+                    v.button_styled("tb-pause", "Pause all", st_btn, .PauseAll)
+                    v.text("tb-msg", s.import_msg, st_amber)
+                })
+                if s.route == 3 {
+                    v.row("ltbanner", ui.Box { w: .Fill, style: st_card2, gap: 8.0, align: ui.Align.Center }, { mut v =>
+                        v.canvas("lt-icon", ui.Size { w: 14.0, h: 14.0 }, |mut c, _t| {
+                            c.tri_solid(ui.canvas.Pt.new(1.0, 2.0), ui.canvas.Pt.new(6.0, 2.0), ui.canvas.Pt.new(6.0, 12.0), c_mint, 0)
+                            c.tri_solid(ui.canvas.Pt.new(1.0, 12.0), ui.canvas.Pt.new(6.0, 12.0), ui.canvas.Pt.new(1.0, 2.0), c_mint, 0)
+                            c.tri_solid(ui.canvas.Pt.new(8.0, 2.0), ui.canvas.Pt.new(13.0, 2.0), ui.canvas.Pt.new(13.0, 12.0), c_mint, 0)
+                            c.tri_solid(ui.canvas.Pt.new(8.0, 12.0), ui.canvas.Pt.new(13.0, 12.0), ui.canvas.Pt.new(8.0, 2.0), c_mint, 0)
+                        })
+                        v.text("lt-txt", "Local test session — isolated socket pair, no public announce, no listener, no outside access.", st_mint)
+                    })
+                }
+
+                if s.screen == .Route {
+                    v.col("routepage", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: st_card }, { mut v =>
+                        v.text("rt-title", "Route indicator — ${route_word(s.route)}", st_title)
+                        v.row("rt-state", ui.Box { gap: 8.0, align: ui.Align.Center }, { mut v =>
+                            v.canvas("rt-ic", ui.Size { w: 14.0, h: 14.0 }, |mut c, _t| {
+        let cc = if s.route == 3 || s.route == 2 { c_mint } else if s.route == 1 { c_amber } else { c_muted }
+        if s.route == 3 {
+            c.tri_solid(ui.canvas.Pt.new(1.0, 2.0), ui.canvas.Pt.new(6.0, 2.0), ui.canvas.Pt.new(6.0, 12.0), cc, 0)
+            c.tri_solid(ui.canvas.Pt.new(1.0, 12.0), ui.canvas.Pt.new(6.0, 12.0), ui.canvas.Pt.new(1.0, 2.0), cc, 0)
+            c.tri_solid(ui.canvas.Pt.new(8.0, 2.0), ui.canvas.Pt.new(13.0, 2.0), ui.canvas.Pt.new(13.0, 12.0), cc, 0)
+            c.tri_solid(ui.canvas.Pt.new(8.0, 12.0), ui.canvas.Pt.new(13.0, 12.0), ui.canvas.Pt.new(8.0, 2.0), cc, 0)
+        } else if s.route == 2 {
+            c.tri_solid(ui.canvas.Pt.new(7.0, 0.5), ui.canvas.Pt.new(13.5, 7.0), ui.canvas.Pt.new(7.0, 7.0), cc, 0)
+            c.tri_solid(ui.canvas.Pt.new(7.0, 0.5), ui.canvas.Pt.new(7.0, 7.0), ui.canvas.Pt.new(0.5, 7.0), cc, 0)
+            c.tri_solid(ui.canvas.Pt.new(0.5, 7.0), ui.canvas.Pt.new(7.0, 7.0), ui.canvas.Pt.new(7.0, 13.5), cc, 0)
+            c.tri_solid(ui.canvas.Pt.new(7.0, 13.5), ui.canvas.Pt.new(7.0, 7.0), ui.canvas.Pt.new(13.5, 7.0), cc, 0)
+        } else if s.route == 1 {
+            c.tri_solid(ui.canvas.Pt.new(2.0, 2.0), ui.canvas.Pt.new(12.0, 2.0), ui.canvas.Pt.new(12.0, 12.0), cc, 0)
+            c.tri_solid(ui.canvas.Pt.new(2.0, 2.0), ui.canvas.Pt.new(12.0, 12.0), ui.canvas.Pt.new(2.0, 12.0), cc, 0)
+        } else {
+            c.line(ui.canvas.Pt.new(2.0, 2.0), ui.canvas.Pt.new(12.0, 2.0), ui.canvas.StrokeStyle.plain(cc))
+            c.line(ui.canvas.Pt.new(12.0, 2.0), ui.canvas.Pt.new(12.0, 12.0), ui.canvas.StrokeStyle.plain(cc))
+            c.line(ui.canvas.Pt.new(12.0, 12.0), ui.canvas.Pt.new(2.0, 12.0), ui.canvas.StrokeStyle.plain(cc))
+            c.line(ui.canvas.Pt.new(2.0, 12.0), ui.canvas.Pt.new(2.0, 2.0), ui.canvas.StrokeStyle.plain(cc))
+        }
+    })
+                            v.text("rt-word", route_word(s.route), st_h)
+                        })
+                        v.text("rt-dev", "Selected device: ${if s.route_device.len() > 0 { s.route_device } else { "none" }}", st_text)
+                        v.text("rt-proto", "Permitted protocols: ${if s.route == 3 { "isolated local socket pair only (no network)" } else if s.route == 2 { "bound interface only (no internet transfer path yet)" } else { "none" }}", st_text)
+                        v.text("rt-change", "Last policy change: ${s.route_changed}", st_muted)
+                        v.text("rt-reason", s.route_reason, if s.route == 1 { st_amber } else { st_text })
+                        v.text("rt-help", "Recovery: choose your already-configured VPN tunnel in Choose VPN, or run the local test. BloodSwarm never falls back to the default route.", st_muted)
+                        v.row("rt-btns", ui.Box { gap: 8.0 }, { mut v =>
+                            v.button_styled("rt-vpn", "Choose VPN", st_btn_primary, .Open(.Vpn))
+                            v.button_styled("rt-back", "Back", st_btn, .Back)
+                        })
+                    })
+                } else if s.screen == .Vpn {
+                    v.col("vpnpage", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: st_card }, { mut v =>
+                        v.text("vpn-title", "Choose VPN tunnel", st_title)
+                        v.text("vpn-note", "Peers and trackers can see the address you connect from. A VPN can change that address. It cannot guarantee anonymity.", st_text)
+                        v.text("vpn-note2", "Select an already-configured tunnel interface. BloodSwarm does not install, buy or reconfigure a VPN and does not send BitTorrent traffic over Tor. The default-route interface is refused.", st_muted)
+                        if s.interfaces.len() == 0 {
+                            v.text("vpn-none", "No interfaces found.", st_muted)
+                        }
+                        for i in 0..s.interfaces.len() {
+                            let nm = s.interfaces[i]
+                            let sel = s.route == 2 && s.route_device == nm
+                            v.button_styled("if-${i}", "${nm}  —  select and validate", if sel { st_btn_sel } else { st_btn }, .PickInterface(i))
+                        }
+                        v.row("vpn-btns", ui.Box { gap: 8.0 }, { mut v =>
+                            v.button_styled("vpn-clear", "Stay offline", st_btn, .ClearInterface)
+                            v.button_styled("vpn-back", "Back", st_btn, .Back)
+                        })
+                        v.text("vpn-res", s.route_reason, if s.route == 1 { st_amber } else if s.route == 2 { st_mint } else { st_muted })
+                    })
+                } else if s.screen == .Settings {
+                    v.col("setpage", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: st_card }, { mut v =>
+                        v.text("set-title", "Settings", st_title)
+                        v.text("set-dest", "Download destination: ${display_path(s.settings.destination)}", st_text)
+                        v.text("set-upload-note", "Uploading pieces shares them with peers. Sharing can begin while a download is still running. Default: off.", st_muted)
+                        v.button_styled("set-upload", "Allow uploads: ${if s.settings.upload_enabled { "ON" } else { "OFF" }}", if s.settings.upload_enabled { st_btn_sel } else { st_btn }, .ToggleUpload)
+                        v.button_styled("set-seed", "Seed after download: ${if s.settings.seed_after_download { "ON" } else { "OFF" }}", if s.settings.seed_after_download { st_btn_sel } else { st_btn }, .ToggleSeed)
+                        v.text("set-session-note", "Session-only mode keeps no torrent history. OS caches and downloaded files remain on disk.", st_muted)
+                        v.button_styled("set-session", "Session-only mode: ${if s.settings.session_only { "ON" } else { "OFF" }}", if s.settings.session_only { st_btn_sel } else { st_btn }, .ToggleSession)
+                        v.text("set-notify", "Hide transfer names in notifications: ON (fixed)", st_muted)
+                        v.row("set-btns", ui.Box { gap: 8.0 }, { mut v =>
+                            v.button_styled("set-clear", "Clear history (keep downloaded files)", st_btn, .ClearHistory)
+                            v.button_styled("set-back", "Back", st_btn, .Back)
+                        })
+                    })
+                } else if s.screen == .Privacy {
+                    v.col("privpage", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: st_card }, { mut v =>
+                        v.text("pv-title", "Privacy and network policy", st_title)
+                        v.text("pv-1", "Peers and trackers can see the address you connect from. A VPN can change that address. It cannot guarantee anonymity.", st_text)
+                        v.text("pv-2", "• Network activity is explicit and user-initiated. Startup is offline.", st_text)
+                        v.text("pv-3", "• One policy: sockets bind to the selected interface before use; the default route is never a fallback.", st_text)
+                        v.text("pv-4", "• HTTPS trackers only by default; HTTP and UDP trackers need separate opt-ins (not enabled).", st_text)
+                        v.text("pv-5", "• DHT, PEX, LAN discovery, UPnP, NAT-PMP, web seeds, remote APIs and auto-updates are off.", st_text)
+                        v.text("pv-6", "• LAN discovery, public IP lookup and third-party services are not used. No telemetry, ads or crash uploads.", st_text)
+                        v.text("pv-7", "• Trackers are shown with query secrets masked. Peer addresses are masked in the Peers panel.", st_muted)
+                        v.text("pv-8", "• Local state: private directory under XDG state/config with owner-only permissions.", st_muted)
+                        v.text("pv-9", "• Local test mode is separate: isolated socket pair, generated file, temporary destination, cleaned up.", st_muted)
+                        v.row("pv-btns", ui.Box { gap: 8.0 }, { mut v =>
+                            v.button_styled("pv-back", "Back", st_btn, .Back)
+                        })
+                    })
+                } else if s.screen == .Magnet || s.screen == .MagnetReview {
+                    v.col("magpage", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: st_card }, { mut v =>
+                        v.text("mag-title", "Magnet link — review before network", st_title)
+                        if s.screen == .Magnet {
+                            v.text("mag-note", "Paste a magnet link. Nothing is fetched and no network activity starts here. A link is only a set of identifiers and trackers.", st_text)
+                            v.text_field("magnet-field", "Magnet link", s.magnet_field.clone(), ui.FieldSpec { style: st_field }, magnet_msg)
+                            v.row("mag-btns", ui.Box { gap: 8.0 }, { mut v =>
+                                v.button_styled("mag-review", "Review link", st_btn_primary, .ReviewMagnet)
+                                v.button_styled("mag-cancel", "Back", st_btn, .CancelMagnet)
+                            })
+                        } else {
+                            v.text("mag-name", "Name: ${if s.pending_name.len() > 0 { s.pending_name } else { "(not given)" }}", st_text)
+                            v.text("mag-hash", "Identifiers: ${s.pending_hash}", st_mono)
+                            v.text("mag-tr", "Trackers proposed (not contacted): ${s.pending_trackers.len()}", st_text)
+                            for i in 0..s.pending_trackers.len() { v.text("mag-tr-${i}", "  ${s.pending_trackers[i]}", st_mono) }
+                            v.text("mag-warn", "The info hash would be shared with trackers or public discovery only after a bound route exists. This build is offline: confirming adds an offline library entry only.", st_amber)
+                            v.row("mag-btns2", ui.Box { gap: 8.0 }, { mut v =>
+                                v.button_styled("mag-confirm", "Add offline entry", st_btn_primary, .ConfirmMagnet)
+                                v.button_styled("mag-back2", "Cancel", st_btn, .CancelMagnet)
+                            })
+                        }
+                    })
+                } else {
+                    // ---- Main dashboard ----
+                    if s.jobs.len() == 0 {
+                        v.col("onboard", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: st_card }, { mut v =>
+                            v.text("ob-title", "A local-first BitTorrent client", st_title)
+                            v.text("ob-l1", "Peers and trackers can see the address you connect from. A VPN can change that address. It cannot guarantee anonymity.", st_text)
+                            v.text("ob-l2", "You are offline. No torrent, tracker or peer is contacted until you choose a tunnel route and start something yourself.", st_muted)
+                            v.row("ob-actions", ui.Box { gap: 8.0 }, { mut v =>
+                                v.button_styled("ob-add", "Add torrent", st_btn_primary, .AddTorrent)
+                                v.button_styled("ob-vpn", "Choose VPN", st_btn, .Open(.Vpn))
+                                v.button_styled("ob-test", "Run local test", st_btn, .RunTest(false))
+                            })
+                            v.text("ob-l3", "Local test: a real transfer between BloodSwarm and a first-party test peer over a private socket pair, using a freshly generated file and a temporary destination. No outside access, no VPN needed, cleaned up afterwards.", st_muted)
+                            v.text("ob-l4", "Uploads are off by default. Internet transfer requires a bound tunnel route.", st_mono)
+                        })
+                    } else {
+                        // Throughput graph card
+                        v.col("graphcard", ui.Box { w: .Fill, style: st_card, gap: 4.0 }, { mut v =>
+                            v.row("ghead", ui.Box { w: .Fill, gap: 12.0, align: ui.Align.Center }, { mut v =>
+                                v.text("gtitle", "Throughput", st_h)
+                                v.text("gdl", "▼ Download 0 B/s", st_mono)
+                                v.text("gul", "▲ Upload 0 B/s", st_mono)
+                                v.text("gcur", "Last local test: ${if s.tested { "verified, idle" } else { "not run" }}  ·  time cursor at now", st_mono)
+                            })
+                            v.canvas("graph", ui.Size { w: 620.0, h: 52.0 }, |mut c, _t| {
+                                let y0 = 44.0
+                                c.line(ui.canvas.Pt.new(0.0, y0), ui.canvas.Pt.new(620.0, y0), ui.canvas.StrokeStyle.plain(c_edge))
+                                c.line(ui.canvas.Pt.new(0.0, y0 - 2.0), ui.canvas.Pt.new(620.0, y0 - 2.0), ui.canvas.StrokeStyle.plain(c_crimson))
+                                c.line(ui.canvas.Pt.new(0.0, y0 - 4.0), ui.canvas.Pt.new(620.0, y0 - 4.0), ui.canvas.StrokeStyle.plain(c_rose))
+                                c.line(ui.canvas.Pt.new(618.0, 2.0), ui.canvas.Pt.new(618.0, y0), ui.canvas.StrokeStyle.plain(c_muted))
+                            })
+                        })
+                        // Transfer table
+                        v.col("table", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }, { mut v =>
+                            v.row("thead", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0, specified: true } }, { mut v =>
+                                v.text_box("th-name", "Name", ui.Sizing.fill(), ui.Sizing.hug(), st_mono)
+                                v.text_box("th-size", "Size", ui.Sizing.fixed(92.0), ui.Sizing.hug(), st_mono)
+                                v.text_box("th-state", "State", ui.Sizing.fixed(150.0), ui.Sizing.hug(), st_mono)
+                                v.text_box("th-tag", "Tag", ui.Sizing.fixed(90.0), ui.Sizing.hug(), st_mono)
+                            })
+                            v.scroll("rows", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, { mut v =>
+                                for i in 0..s.jobs.len() {
+                                    let j = s.jobs[i]
+                                    let sel = s.selected == i.to_i64()
+                                    v.row("job-${i}", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 8.0, style: if sel { st_row_sel } else { st_row }, align: ui.Align.Center }, { mut v =>
+                                        v.text_box("jn-${i}", j.name, ui.Sizing.fill(), ui.Sizing.hug(), st_text)
+                                        v.text_box("js-${i}", "${j.size} B", ui.Sizing.fixed(92.0), ui.Sizing.hug(), st_num)
+                                        v.text_box("jst-${i}", state_word(j), ui.Sizing.fixed(150.0), ui.Sizing.hug(), if j.state == 2 || j.kind == 1 { st_mint } else { st_text })
+                                        v.text_box("jt-${i}", if j.local { "Local test" } else if j.is_private { "Private" } else if j.has_v2 && j.has_v1 { "Hybrid" } else { "Library" }, ui.Sizing.fixed(90.0), ui.Sizing.hug(), st_muted)
+                                    })
+                                    v.on_click(.Select(i.to_i64()))
+                                }
+                            })
+                        })
+                    }
+
+                    // Inspector
+                    if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
+                        let selix = s.selected.to_u64()
+                        let j = s.jobs[selix]
+                        v.col("insp", ui.Box { w: .Fill, h: .Fixed { pt: 300.0 }, gap: 6.0, style: st_card }, { mut v =>
+                            v.row("tabs", ui.Box { w: .Fill, gap: 4.0, align: ui.Align.Center }, { mut v =>
+                                v.button_styled("tab-0", "Overview", if s.tab == 0 { st_tab_on } else { st_tab }, .Tab(0))
+                                v.button_styled("tab-1", "Files", if s.tab == 1 { st_tab_on } else { st_tab }, .Tab(1))
+                                v.button_styled("tab-2", "Pieces (Pulse)", if s.tab == 2 { st_tab_on } else { st_tab }, .Tab(2))
+                                v.button_styled("tab-3", "Peers", if s.tab == 3 { st_tab_on } else { st_tab }, .Tab(3))
+                                v.button_styled("tab-4", "Trackers", if s.tab == 4 { st_tab_on } else { st_tab }, .Tab(4))
+                                v.button_styled("tab-5", "Privacy", if s.tab == 5 { st_tab_on } else { st_tab }, .Tab(5))
+                                v.button_styled("insp-fold", if s.inspector_open { "Hide inspector" } else { "Show inspector" }, st_btn, .ToggleInspector)
+                            })
+                            if s.inspector_open {
+                                if s.tab == 0 {
+                                    v.row("ov", ui.Box { w: .Fill, h: .Fill, gap: 16.0 }, { mut v =>
+                                        v.col("ov-l", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, { mut v =>
+                                            v.text("ov-name", j.name, st_h)
+                                            v.text("ov-state", "State: ${state_word(j)}", st_text)
+                                            v.text("ov-size", "Size: ${j.size} bytes  ·  Pieces: ${j.verified} / ${j.pieces} verified  ·  Piece length: ${j.piece_length}", st_num)
+                                            v.text("ov-hash", "Info hash: ${j.info_hash}", st_mono)
+                                            if j.sha256.len() > 0 { v.text("ov-sha", "Verified SHA-256: ${j.sha256}", st_mono) }
+                                            v.text("ov-detail", j.detail, st_muted)
+                                        })
+                                        v.col("ov-r", ui.Box { h: .Hug, gap: 6.0 }, { mut v =>
+                                            if !j.local {
+                                                v.row("ov-b1", ui.Box { gap: 6.0 }, { mut v =>
+                                                    v.button_styled("ov-pause", if j.state == 1 { "Resume" } else { "Pause" }, st_btn, if j.state == 1 { .ResumeSelected } else { .PauseSelected })
+                                                    v.button_styled("ov-recheck", "Force recheck", st_btn, .RecheckSelected)
+                                                    v.button_styled("ov-remove", "Remove (keeps files)", st_btn, .RemoveSelected)
+                                                })
+                                                v.text("ov-route", "Internet transfer path is disabled in this build: no tracker or peer connection is attempted.", st_muted)
+                                            } else {
+                                                v.text("ov-lt", "Local test: isolated socket pair, generated file, verified download and upload, temporary destination cleaned up.", st_mint)
+                                            }
+                                        })
+                                    })
+                                } else if s.tab == 1 {
+                                    v.col("files", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }, { mut v =>
+                                        if j.files.len() == 0 {
+                                            v.text("files-empty", "No file list for this entry.", st_muted)
+                                        }
+                                        for i in 0..j.files.len() {
+                                            let f = j.files[i]
+                                            v.text("file-${i}", "${if j.selected_file == i.to_i64() { "▶ " } else { "  " }}${f.path}  ·  ${f.length} bytes${if j.local { "  ·  temporary copy cleaned up" } else { "" }}", if j.selected_file == i.to_i64() { st_h } else { st_text })
+                                        }
+                                    })
+                                } else if s.tab == 2 {
+                                    // Pulse: piece map with legend and details
+                                    v.col("pulse", ui.Box { w: .Fill, h: .Fill, gap: 5.0 }, { mut v =>
+                                        v.text("pl-legend", "Pulse piece map — mint filled = verified, hollow outline = not verified, crimson with ivory frame = selected. Each tile is one piece.", st_mono)
+                                        if j.pieces == 0 {
+                                            v.text("pl-none", "No piece map: metadata is not available for this entry.", st_muted)
+                                        } else {
+                                            let cols: u64 = 16
+                                            let rows = (j.pieces + cols - 1) / cols
+                                            for r in 0..rows {
+                                                v.row("pr-${r}", ui.Box { gap: 3.0, align: ui.Align.Center }, { mut v =>
+                                                    for cix in 0..cols {
+                                                        let p = r * cols + cix
+                                                        if p < j.pieces {
+                                                            let verified = p < j.verified
+                                                            let chosen = j.selected_piece == p.to_i64()
+                                                            let pst = v.style(ui.Style { bg: .Some(if chosen { c_crimson } else if verified { c_mint } else { c_bg }), border_w: 1.0, border: .Some(if chosen { c_ivory } else { c_edge }), radius: 2.0 })
+                                                            v.rect("pc-${p}", ui.Box { w: .Fixed { pt: 15.0 }, h: .Fixed { pt: 15.0 }, style: pst })
+                                                            v.on_click(.SelectPiece(p))
+                                                        }
+                                                    }
+                                                })
+                                            }
+                                            if j.selected_piece >= 0 && j.selected_piece.to_u64() < j.pieces {
+                                                let sp = j.selected_piece.to_u64()
+                                                let plen = j.piece_length
+                                                let start = sp * plen
+                                                let end = if start + plen <= j.size { start + plen } else { j.size }
+                                                let vtxt = if sp < j.verified { "Verified (SHA-1 and SHA-256 for hybrid)" } else { "Not verified" }
+                                                v.row("pl-det", ui.Box { gap: 10.0, align: ui.Align.Center }, { mut v =>
+                                                    v.text("pl-dtx", "Piece ${sp}  ·  bytes ${start}–${end} (${end - start} bytes)  ·  ${vtxt}", st_text)
+                                                    v.button_styled("pl-locate", "Locate file", st_btn, .LocateFile)
+                                                })
+                                            } else {
+                                                v.text("pl-hint", "Select a piece tile to see its range, byte count, verification state and owning file.", st_muted)
+                                            }
+                                        }
+                                    })
+                                } else if s.tab == 3 {
+                                    v.col("peers", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, { mut v =>
+                                        v.text("pe-title", "Peers", st_h)
+                                        v.text("pe-0", "No peer connections. Peer addresses are masked (a.b.x.x).", st_text)
+                                        v.text("pe-1", "Internet peer connections require a bound tunnel route and are not attempted while offline, blocked or in local test mode.", st_muted)
+                                    })
+                                } else if s.tab == 4 {
+                                    v.col("trk", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, { mut v =>
+                                        v.text("trk-title", "Trackers (query secrets masked)", st_h)
+                                        if j.trackers.len() == 0 {
+                                            v.text("trk-none", "No trackers in this entry.", st_muted)
+                                        }
+                                        for i in 0..j.trackers.len() { v.text("trk-${i}", "  ${j.trackers[i]}", st_mono) }
+                                        v.text("trk-note", "HTTPS trackers only by default. HTTP and UDP trackers require separate explicit opt-ins with a confidentiality warning and are not enabled. Web seeds are disabled.", st_muted)
+                                    })
+                                } else {
+                                    v.col("jp", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, { mut v =>
+                                        v.text("jp-title", "Privacy facts for this transfer", st_h)
+                                        v.text("jp-1", "Format: ${if j.has_v1 && j.has_v2 { "hybrid v1+v2 (never downgraded)" } else if j.has_v2 { "BitTorrent v2" } else { "BitTorrent v1" }}", st_text)
+                                        v.text("jp-2", "Private torrent (BEP 27): ${if j.is_private { "yes — public discovery forbidden" } else { "no" }}", st_text)
+                                        v.text("jp-3", "Trackers: ${j.trackers.len()} configured, masked in this panel. Passkeys are never shown.", st_muted)
+                                        v.text("jp-4", "Uploading: ${if s.settings.upload_enabled { "allowed" } else { "off" }}  ·  Seed after download: ${if s.settings.seed_after_download { "on" } else { "off" }}  ·  Session-only: ${if s.settings.session_only { "on" } else { "off" }}", st_muted)
+                                        v.text("jp-5", "Local state and logs never store full magnets, passkeys or peer addresses.", st_muted)
+                                    })
+                                }
+                            }
+                        })
+                    }
+                }
+            }
+        })
+    }
+}
+
+// ---- Update ----
+
+fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Threads, bloodswarm.native.NetSys, bloodswarm.native.CryptoSys } {
+    match msg {
+        .Select(i) => { s.selected = i; s.screen = .Main }
+        .Tab(t) => { s.tab = t; s.inspector_open = true }
+        .ToggleInspector => { s.inspector_open = !s.inspector_open }
+        .Open(sc) => {
+            if sc == .Vpn { s.interfaces = interface_list() }
+            s.screen = sc
+        }
+        .Back => { s.screen = .Main }
+        .RunTest(hybrid) => { run_local_test(mut s, hybrid) }
+        .PickInterface(ix) => {
+            if ix < s.interfaces.len() {
+                let name = s.interfaces[ix]
+                let vres = validate_interface(name)
+                s.route_device = name.clone()
+                s.route_changed = "User selected interface ${name}"
+                if vres.0 {
+                    s.route = 2
+                    s.route_reason = vres.1
+                    s.settings.selected_interface = name.clone()
+                    let _ = bloodswarm.storage.save_settings(s.settings)
+                } else {
+                    s.route = 1
+                    s.route_reason = vres.1
+                }
+            }
+        }
+        .ClearInterface => {
+            s.route = 0
+            s.route_device = ""
+            s.route_changed = "User chose to stay offline"
+            s.route_reason = "Offline. No network activity. Choose a VPN tunnel or run the local test."
+            s.settings.selected_interface = ""
+            let _ = bloodswarm.storage.save_settings(s.settings)
+        }
+        .ToggleUpload => {
+            s.settings.upload_enabled = !s.settings.upload_enabled
+            let _ = bloodswarm.storage.save_settings(s.settings)
+        }
+        .ToggleSeed => {
+            s.settings.seed_after_download = !s.settings.seed_after_download
+            let _ = bloodswarm.storage.save_settings(s.settings)
+        }
+        .ToggleSession => {
+            s.settings.session_only = !s.settings.session_only
+            let _ = bloodswarm.storage.save_settings(s.settings)
+            if s.settings.session_only {
+                let _ = bloodswarm.storage.clear_library_state()
+            } else {
+                sync_library(s)
+            }
+        }
+        .PauseAll => {
+            for i in 0..s.jobs.len() {
+                if !s.jobs[i].local && s.jobs[i].state != 2 {
+                    s.jobs[i].state = 1
+                    s.jobs[i].detail = "Paused by user. Resume runs policy checks first."
+                }
+            }
+            sync_library(s)
+        }
+        .PauseSelected => {
+            if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
+                let ix = s.selected.to_u64()
+                if !s.jobs[ix].local {
+                    s.jobs[ix].state = 1
+                    s.jobs[ix].detail = "Paused by user. Resume runs policy checks first."
+                }
+            }
+            sync_library(s)
+        }
+        .ResumeSelected => {
+            if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
+                let ix = s.selected.to_u64()
+                if !s.jobs[ix].local {
+                    if s.route == 2 {
+                        s.jobs[ix].state = 0
+                        s.jobs[ix].detail = "Internet transfer path is not enabled in this build; stays stopped."
+                    } else {
+                        s.jobs[ix].state = 3
+                        s.jobs[ix].detail = "Blocked: no permitted route. Choose a VPN tunnel in Choose VPN or run the local test."
+                        s.import_msg = "Resume blocked: no permitted route."
+                    }
+                }
+            }
+        }
+        .RecheckSelected => {
+            if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
+                let ix = s.selected.to_u64()
+                if !s.jobs[ix].local {
+                    s.jobs[ix].verified = 0
+                    s.jobs[ix].detail = "Recheck complete: no local data files verified yet. Existing files are never trusted without piece hashes."
+                    if s.jobs[ix].state == 2 { s.jobs[ix].state = 0 }
+                }
+            }
+        }
+        .RemoveSelected => {
+            if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
+                let ix = s.selected.to_u64()
+                if !s.jobs[ix].local {
+                    let id = s.jobs[ix].persist_id.clone()
+                    if id.len() > 0 { let _ = bloodswarm.native.unlink_path(bloodswarm.storage.torrent_store_path(id)) }
+                    let kept: Vec<Job> = []
+                    for k in 0..s.jobs.len() {
+                        if k != ix { kept.push(s.jobs[k].clone()) }
+                    }
+                    s.jobs = kept
+                    if s.jobs.len() == 0 { s.selected = -1 } else if ix >= s.jobs.len() { s.selected = (s.jobs.len() - 1).to_i64() }
+                    s.import_msg = "Removed from library. Downloaded files were kept."
+                    sync_library(s)
+                }
+            }
+        }
+        .SelectPiece(p) => {
+            if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
+                s.jobs[s.selected.to_u64()].selected_piece = p.to_i64()
+            }
+        }
+        .LocateFile => {
+            if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
+                let ix = s.selected.to_u64()
+                let sp = s.jobs[ix].selected_piece
+                if sp >= 0 {
+                    let pl = s.jobs[ix].piece_length
+                    let start = sp.to_u64() * pl
+                    // First file whose byte range contains the piece start.
+                    let acc: u64 = 0
+                    for i in 0..s.jobs[ix].files.len() {
+                        let end = acc + s.jobs[ix].files[i].length
+                        if start < end {
+                            s.jobs[ix].selected_file = i.to_i64()
+                            break
+                        }
+                        acc = end
+                    }
+                }
+                s.tab = 1
+            }
+        }
+        .AddTorrent => {
+            let p = pick_torrent_path()
+            if p.len() > 0 {
+                add_torrent_path(p, mut s)
+            }
+            s.screen = .Main
+        }
+        .MagnetChanged(t) => {
+            s.magnet_field.set(t.clone())
+            if t.len() <= 8192 { s.magnet_input = t.clone() }
+            if s.magnet_input.len() > 8192 { s.magnet_input = s.magnet_input[0..8192].clone() }
+        }
+        .ReviewMagnet => {
+            let txt = trim_line(s.magnet_input)
+            if txt.len() == 0 {
+                s.import_msg = "Paste a magnet link first."
+            } else {
+                let m = try { bloodswarm.metainfo.parse_magnet(txt)? } catch { _ => { s.import_msg = "That magnet link is not valid."; return } }
+                s.pending_name = m.name.clone()
+                let hval: str = ""
+                if m.has_v1 { hval = "btih:${bloodswarm.metainfo.to_hex(m.info_hash_v1[0..20])}" }
+                if m.has_v2 {
+                    if hval.len() > 0 { hval = "${hval}  btmh:${bloodswarm.metainfo.to_hex(m.info_hash_v2[0..32])}" }
+                    else { hval = "btmh:${bloodswarm.metainfo.to_hex(m.info_hash_v2[0..32])}" }
+                }
+                s.pending_hash = hval
+                s.pending_trackers = []
+                for i in 0..m.trackers.len() { s.pending_trackers.push(mask_tracker(m.trackers[i])) }
+                s.screen = .MagnetReview
+            }
+        }
+        .ConfirmMagnet => {
+            if s.pending_hash.len() > 0 {
+                let j = Job { name: if s.pending_name.len() > 0 { s.pending_name.clone() } else { "magnet-link" }, info_hash: s.pending_hash.clone(), kind: 2, state: 3, detail: "Magnet identifiers reviewed offline. Metadata retrieval, public discovery and trackers are not contacted until a bound route exists and you explicitly allow it." }
+                for i in 0..s.pending_trackers.len() { j.trackers.push(s.pending_trackers[i].clone()) }
+                s.jobs.push(j)
+                s.selected = (s.jobs.len() - 1).to_i64()
+                s.screen = .Main
+                s.tab = 0
+                s.inspector_open = true
+            }
+        }
+        .CancelMagnet => { s.screen = .Main }
+        .ClearHistory => {
+            let _ = bloodswarm.storage.clear_library_state()
+            let kept: Vec<Job> = []
+            for i in 0..s.jobs.len() {
+                if s.jobs[i].local || s.jobs[i].persist_id.len() == 0 { kept.push(s.jobs[i].clone()) }
+            }
+            s.jobs = kept
+            s.selected = -1
+            s.import_msg = "History cleared. Downloaded files and settings were kept."
+        }
+    }
+}
+
+priv fn parse_window_size(txt: str) -> (f32, f32) {
+    let b = std.bytes.of_str(txt)
+    let w: u32 = 0
+    let h: u32 = 0
+    let part: u8 = 0
+    let digits: u32 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= '0' && c <= '9' {
+            let d = (c - '0').to_u32()
+            if part == 0 { w = w * 10 + d } else { h = h * 10 + d }
+            digits += 1
+        } else if (c == 'x' || c == 'X') && part == 0 {
+            part = 1
+            digits = 0
+        }
+    }
+    if part == 1 && w >= 640 && h >= 480 && w <= 7680 && h <= 4320 && digits > 0 {
+        return (w.to_f64().to_f32(), h.to_f64().to_f32())
+    }
+    (0.0, 0.0)
+}
+
+pub fn main() -> u8 {
+    provide {
+        ui.WindowHost,
+        bloodswarm.native.NetSys,
+        bloodswarm.native.CryptoSys,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Threads.Live,
+    } {
+        let s = State {}
+        s.settings = bloodswarm.storage.load_settings()
+        restore_library(mut s)
+        // Open With / URI handler arguments are treated as data only.
+        let args = std.os.args()
+        let arg_done = false
+        for ai in 0..args.len() {
+            if !arg_done {
+                let arg = args[ai]
+                if arg.len() <= 16384 && arg.len() > 0 && arg.byte(0) != 45 {
+                    let b = std.bytes.of_str(arg)
+                    let mag = std.bytes.of_str("magnet:")
+                    let is_mag = b.len() >= 7 && b[0] == mag[0] && b[1] == mag[1] && b[2] == mag[2] && b[3] == mag[3] && b[4] == mag[4] && b[5] == mag[5] && b[6] == mag[6]
+                    let fileu = std.bytes.of_str("file://")
+                    let is_fileu = b.len() >= 7 && b[0] == fileu[0] && b[1] == fileu[1] && b[2] == fileu[2] && b[3] == fileu[3] && b[4] == fileu[4] && b[5] == fileu[5] && b[6] == fileu[6]
+                    let tor = std.bytes.of_str(".torrent")
+                    let is_tor = b.len() > 8 && b[b.len() - 8] == tor[0] && b[b.len() - 7] == tor[1] && b[b.len() - 6] == tor[2] && b[b.len() - 5] == tor[3] && b[b.len() - 4] == tor[4] && b[b.len() - 3] == tor[5] && b[b.len() - 2] == tor[6] && b[b.len() - 1] == tor[7]
+                    if is_mag || is_fileu || is_tor {
+                        arg_done = true
+                        if is_mag {
+                            s.magnet_field.set(arg.clone())
+                            s.magnet_input = arg.clone()
+                            s.screen = .Magnet
+                            let m = try { bloodswarm.metainfo.parse_magnet(arg.clone())? } catch { _ => return ui.app.run("BloodSwarm", 1440.0, 900.0, s, draw, on) }
+                            s.pending_name = m.name.clone()
+                            let hval: str = ""
+                            if m.has_v1 { hval = "btih:${bloodswarm.metainfo.to_hex(m.info_hash_v1[0..20])}" }
+                            if m.has_v2 { hval = if hval.len() > 0 { "${hval}  btmh:${bloodswarm.metainfo.to_hex(m.info_hash_v2[0..32])}" } else { "btmh:${bloodswarm.metainfo.to_hex(m.info_hash_v2[0..32])}" } }
+                            s.pending_hash = hval
+                            s.pending_trackers = []
+                            for ti in 0..m.trackers.len() { s.pending_trackers.push(mask_tracker(m.trackers[ti])) }
+                            s.screen = .MagnetReview
+                        } else {
+                            let p = strip_file_uri(arg)
+                            add_torrent_path(p, mut s)
+                        }
+                    }
+                }
+            }
+        }
+        let mut_w: f32 = 1440.0
+        let mut_h: f32 = 900.0
+        let wenv = env_text("BLOODSWARM_WINDOW")
+        let ws = parse_window_size(wenv)
+        if ws.0 > 0.0 && ws.1 > 0.0 {
+            mut_w = ws.0
+            mut_h = ws.1
+        }
+        let scenario = env_text("BLOODSWARM_SCENARIO")
+        let tabenv = env_text("BLOODSWARM_TAB")
+        let inspenv = env_text("BLOODSWARM_INSPECTOR")
+        let screnv = env_text("BLOODSWARM_SCREEN")
+        if scenario == "local" { run_local_test(mut s, false) }
+        if scenario == "local-hybrid" { run_local_test(mut s, true) }
+        if tabenv == "0" { s.tab = 0 }
+        if tabenv == "1" { s.tab = 1 }
+        if tabenv == "2" { s.tab = 2 }
+        if tabenv == "3" { s.tab = 3 }
+        if tabenv == "4" { s.tab = 4 }
+        if tabenv == "5" { s.tab = 5 }
+        if inspenv == "closed" { s.inspector_open = false }
+        if screnv == "route" { s.screen = .Route }
+        if screnv == "vpn" { s.interfaces = interface_list(); s.screen = .Vpn }
+        if screnv == "settings" { s.screen = .Settings }
+        if screnv == "privacy" { s.screen = .Privacy }
+        if screnv == "magnet" { s.screen = .Magnet }
+        ui.app.run("BloodSwarm", mut_w, mut_h, s, draw, on)
+    }
+}

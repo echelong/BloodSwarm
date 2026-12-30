@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=BloodSwarm
+GenericName=BitTorrent Client
+Comment=Local-first BitTorrent client
+Exec=@EXEC@ %U
+TryExec=@EXEC@
+Icon=bloodswarm
+Terminal=false
+Categories=Network;FileTransfer;P2P;KDE;Qt;
+Keywords=torrent;bittorrent;magnet;download;bloodswarm;
+MimeType=application/x-bittorrent;x-scheme-handler/magnet;
+StartupNotify=true
+StartupWMClass=BloodSwarm

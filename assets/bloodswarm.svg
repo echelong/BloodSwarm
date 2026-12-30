@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>BloodSwarm</title>
+  <desc>Original faceted ruby drop with negative-space diamond, built from connected pieces.</desc>
+  <!-- Four connected facets around an open diamond. Background gaps make the facets read as pieces. -->
+  <g stroke="#09090D" stroke-width="7" stroke-linejoin="round">
+    <!-- upper-left facet -->
+    <polygon points="128,18 54,104 98,148 128,112" fill="#C21F3D"/>
+    <!-- upper-right facet -->
+    <polygon points="128,18 128,112 158,148 202,104" fill="#FF7994"/>
+    <!-- lower-left facet -->
+    <polygon points="54,104 78,182 128,242 128,186 98,148" fill="#FF3157"/>
+    <!-- lower-right facet -->
+    <polygon points="202,104 158,148 128,186 128,242 178,182" fill="#E0264A"/>
+  </g>
+  <!-- interior facet cut lines -->
+  <g stroke="#09090D" stroke-width="7" stroke-linecap="round">
+    <line x1="128" y1="18" x2="128" y2="112"/>
+  </g>
+</svg>
