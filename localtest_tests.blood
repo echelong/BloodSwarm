@@ -1,22 +1,24 @@
 namespace bloodswarm.localtest
 
-test "local test v1 transfer both directions" {
-    provide { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.SystemFs, std.sys.Threads.Live, std.sys.SystemEnv } {
+test "local test v1 download-only transfer" {
+    provide { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.SystemFs, std.sys.Threads.Live, std.sys.SystemEnv, std.sys.Clock.Live } {
         let r = run(false)
         assert r.ok
-        assert r.download_ok && r.upload_ok
+        assert r.download_ok && r.refusal_ok
+        assert r.payload_sent_bytes == 0
+        assert r.refusal_requests == 1
         assert r.pieces == 7
         assert r.bytes == 100000
         assert r.sha256.len() == 64
-        assert r.detail == "download and upload verified"
+        assert r.detail == "download verified; upload requests refused"
     }
 }
 
-test "local test hybrid transfer both directions" {
-    provide { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.SystemFs, std.sys.Threads.Live, std.sys.SystemEnv } {
+test "local test hybrid download-only transfer" {
+    provide { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.SystemFs, std.sys.Threads.Live, std.sys.SystemEnv, std.sys.Clock.Live } {
         let r = run(true)
         assert r.ok
         assert r.hybrid
-        assert r.download_ok && r.upload_ok
+        assert r.download_ok && r.refusal_ok
     }
 }

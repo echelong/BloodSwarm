@@ -1,0 +1,156 @@
+/// Harness for independent verification against a reference BitTorrent seeder.
+/// When BLOODSWARM_REF_MODE is unset this test does nothing (safe for offline CI).
+/// The orchestrator tests/independent/verify.py runs it inside an isolated network
+/// namespace with explicit test-only environment values.
+namespace bloodswarm.engineref
+
+priv fn env_text(name: str) -> str needs { std.sys.Env } {
+    try { std.os.env(name)? } catch { _ => "" }
+}
+
+priv fn selected_from_env(envlist: str, nfiles: u64) -> Vec<bool> {
+    let sel = Vec.filled(nfiles, false)
+    let b = std.bytes.of_str(envlist)
+    if b.len() == 0 { return sel }
+    let cur: u64 = 0
+    let digits: u64 = 0
+    for i in 0..b.len() + 1u64 {
+        let done = i == b.len() || b[i] == ','
+        if done {
+            if digits > 0 && cur < nfiles { sel[cur] = true }
+            cur = 0
+            digits = 0
+        } else if b[i] >= '0' && b[i] <= '9' {
+            cur = cur * 10 + (b[i] - '0').to_u64()
+            digits += 1
+        }
+    }
+    sel
+}
+
+priv fn parse_peer(s: str) -> (bool, bloodswarm.tracker.PeerAddr) {
+    let pa = bloodswarm.tracker.PeerAddr {}
+    if s.len() == 0 { return (false, pa) }
+    let b = std.bytes.of_str(s)
+    let colon: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    for i in 0..b.len() {
+        if b[i] == ':' { colon = i }
+    }
+    if colon == 0xFFFF_FFFF_FFFF_FFFF { return (false, pa) }
+    let ip_s = std.text.from_utf8_lossy(b[0..colon])
+    let (ok, ip) = bloodswarm.tracker.parse_ipv4(ip_s)
+    if !ok { return (false, pa) }
+    let ps = std.text.from_utf8_lossy(b[colon + 1..b.len()])
+    let pb = std.bytes.of_str(ps)
+    if pb.len() == 0 || pb.len() > 5 { return (false, pa) }
+    let port: u32 = 0
+    for i in 0..pb.len() {
+        if pb[i] < '0' || pb[i] > '9' { return (false, pa) }
+        port = port * 10 + (pb[i] - '0').to_u32()
+    }
+    if port == 0 || port > 65535 { return (false, pa) }
+    pa.ip = ip
+    pa.port = port.to_u16()
+    (true, pa)
+}
+
+test "independent reference seeder download-only harness" {
+    provide { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let mode = env_text("BLOODSWARM_REF_MODE")
+        if mode.len() > 0 {
+            let torrent_path = env_text("BLOODSWARM_REF_TORRENT")
+            let dest = env_text("BLOODSWARM_REF_DEST")
+            let tracker_url = env_text("BLOODSWARM_REF_TRACKER")
+            let device = env_text("BLOODSWARM_REF_DEVICE")
+            let local_ip = env_text("BLOODSWARM_REF_LOCAL_IP")
+            let result_path = env_text("BLOODSWARM_REF_RESULT")
+            let peer_s = env_text("BLOODSWARM_REF_EXTRA_PEER")
+            let sel_s = env_text("BLOODSWARM_REF_SELECT")
+            let expect_refused = env_text("BLOODSWARM_REF_EXPECT_REFUSED") == "1"
+
+            let rawb = std.sys.Fs.read_regular_bounded_nofollow(torrent_path, 16_777_216)?
+            let raw: Vec<u8> = []
+            let rv = rawb.view_of()
+            for i in 0..rv.len() { raw.push(rv[i]) }
+            let t = bloodswarm.metainfo.parse(move raw)?
+            let tfiles = t.files.len()
+
+            let selected: Vec<bool> = []
+            if mode == "selective" {
+                let pick = if sel_s.len() > 0 { sel_s.clone() } else { "0,2" }
+                selected = selected_from_env(pick, tfiles)
+            } else {
+                for fi in 0..tfiles {
+                    selected.push(!t.files[fi].is_pad)
+                }
+            }
+
+            let policy = bloodswarm.engine.Policy {}
+            if mode == "blocked_default" || mode == "blocked_loopback" {
+                policy.test_mode = false
+                policy.device = device.clone()
+                policy.local_ip = local_ip.clone()
+                policy.allow_http = false
+                policy.allow_private = false
+            } else if mode == "blocked_nodevice" {
+                policy.test_mode = false
+                policy.device = ""
+                policy.local_ip = ""
+                policy.allow_http = false
+                policy.allow_private = false
+            } else {
+                policy.test_mode = true
+                policy.device = device.clone()
+                policy.local_ip = local_ip.clone()
+                policy.allow_http = true
+                policy.allow_private = true
+            }
+
+            let trackers: Vec<str> = []
+            if tracker_url.len() > 0 { trackers.push(tracker_url.clone()) }
+            let extra: Vec<bloodswarm.tracker.PeerAddr> = []
+            let (pok, pa) = parse_peer(peer_s)
+            if pok { extra.push(pa) }
+
+            let cfg = bloodswarm.engine.Config {
+                torrent: t.clone(), destination: dest.clone(), selected, policy,
+                extra_peers: extra, trackers, max_peers: 8, max_duration_ms: 90_000,
+            }
+            let r = bloodswarm.engine.download(cfg)
+            let js = bloodswarm.engine.Report.json(r)
+            let _ = try { std.sys.Fs.write_atomic(result_path, std.bytes.of_str(js).view_of())?; true } catch { _ => false }
+
+            if mode == "restart" {
+                assert !r.ok
+                assert r.state == bloodswarm.engine.STATE_FAILED
+                assert r.peers_connected == 0
+                assert r.downloaded_bytes == 0
+                assert r.files_written == 0
+                assert r.payload_sent_bytes == 0
+                assert r.piece_msgs_sent == 0
+                assert r.error.len() > 0
+            } else if mode == "blocked_default" || mode == "blocked_loopback" || mode == "blocked_nodevice" {
+                assert r.state == bloodswarm.engine.STATE_BLOCKED
+                assert !r.ok
+                assert r.error.len() > 0
+                assert r.peers_connected == 0
+                assert r.trackers_announced == 0
+                assert r.downloaded_bytes == 0
+                assert r.payload_sent_bytes == 0
+            } else {
+                assert r.ok
+                assert r.state == bloodswarm.engine.STATE_COMPLETED
+                assert r.error.len() == 0
+                assert r.payload_sent_bytes == 0
+                assert r.piece_msgs_sent == 0
+                assert r.listening_sockets == 0
+                assert r.stopped_cleanly
+                assert r.pieces_verified == r.pieces_selected
+                assert r.downloaded_bytes > 0
+                assert r.files_written == r.files_selected
+                if mode == "selective" { assert r.selective }
+                if expect_refused { assert r.refused_requests >= 1 }
+            }
+        }
+    }
+}

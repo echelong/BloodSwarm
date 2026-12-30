@@ -44,12 +44,61 @@ jobs:
       - name: Fetch locked Blood dependencies
         run: blood pkg fetch
 
-      - name: Run bounded parser, native, metainfo and local-test suites
+      - name: Run bounded parser, native, metainfo, local-test and download-only suites
         run: |
           blood test bencode_tests.blood
           blood test native_tests.blood
           blood test metainfo_tests.blood
           blood test localtest_tests.blood
+          blood test download_only_tests.blood
+          blood test engine_ref_tests.blood
 
       # Native window builds need Linux graphics/font headers and wgpu-native.
       # They are documented in README.md and are not run in this hosted runner.
+
+  independent-download-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      BLOOD_TOOLCHAIN: "0.0.25"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Install build and traffic-inspection prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld libssl-dev ca-certificates curl python3-venv python3-pip tcpdump iproute2
+
+      - name: Install Blood (project pins 0.0.25 in package.blood)
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install pinned Blood toolchain 0.0.25
+        run: blood toolchain install 0.0.25
+
+      - name: Fetch locked Blood dependencies
+        run: blood pkg fetch
+
+      - name: Install libtorrent reference seeder (test dependency only)
+        run: |
+          python3 -m venv /tmp/refclient-venv
+          /tmp/refclient-venv/bin/pip install --upgrade pip
+          /tmp/refclient-venv/bin/pip install libtorrent
+
+      - name: Independent download-only verification (libtorrent seeder, proxy, tcpdump, isolated netns)
+        run: |
+          BLOOD_BIN="$(command -v blood)"
+          sudo -E env "BLOODSWARM_REF_PYTHON=/tmp/refclient-venv/bin/python" "BLOODSWARM_BLOOD=$BLOOD_BIN" "BS_EVIDENCE_DIR=$RUNNER_TEMP/bloodswarm-independent-evidence"             unshare -rn /tmp/refclient-venv/bin/python tests/independent/verify.py
+
+      - name: Upload independent verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: independent-download-only-evidence
+          path: ${{ runner.temp }}/bloodswarm-independent-evidence
+          if-no-files-found: warning

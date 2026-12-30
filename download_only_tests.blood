@@ -1,0 +1,118 @@
+/// Permanent download-only regression tests.
+/// These tests fail if file-serving or upload messages are reintroduced into the
+/// download engine, if the low-level sender permits PIECE/HAVE/BITFIELD, or if the
+/// policy gate stops refusing unbound/default-route operation.
+namespace bloodswarm.downloadonly
+
+priv fn env_text(name: str) -> str needs { std.sys.Env } {
+    try { std.os.env(name)? } catch { _ => "" }
+}
+
+priv fn contains(hay: str, needle: str) -> bool {
+    let h = std.bytes.of_str(hay)
+    let nd = std.bytes.of_str(needle)
+    if nd.len() == 0 || h.len() < nd.len() { return false }
+    let i: u64 = 0
+    while i + nd.len() <= h.len() {
+        let mut_ok = true
+        for j in 0..nd.len() {
+            if h[i + j] != nd[j] { mut_ok = false }
+        }
+        if mut_ok { return true }
+        i += 1
+    }
+    false
+}
+
+test "peer sender forbids upload-side messages at protocol layer" {
+    provide { bloodswarm.native.NetSys } {
+        let (a, b) = bloodswarm.native.socket_pair()?
+        let req = bloodswarm.peer.build_request(0u32, 0u32, 16384u32)
+        let piece = Vec.filled(64, 7u8)
+        let empty: Vec<u8> = []
+        // Forbidden messages must fail with UploadForbidden and write nothing.
+        let bad_piece = try { bloodswarm.peer.send_download_msg(a, bloodswarm.peer.MSG_PIECE, piece.view_of())?; false } catch { _ => true }
+        let bad_have = try { bloodswarm.peer.send_download_msg(a, bloodswarm.peer.MSG_HAVE, empty.view_of())?; false } catch { _ => true }
+        let bad_bf = try { bloodswarm.peer.send_download_msg(a, bloodswarm.peer.MSG_BITFIELD, empty.view_of())?; false } catch { _ => true }
+        let bad_ext = try { bloodswarm.peer.send_download_msg(a, bloodswarm.peer.MSG_EXTENDED, empty.view_of())?; false } catch { _ => true }
+        let bad_unchoke = try { bloodswarm.peer.send_download_msg(a, bloodswarm.peer.MSG_UNCHOKE, empty.view_of())?; false } catch { _ => true }
+        assert bad_piece && bad_have && bad_bf && bad_ext && bad_unchoke
+        // Allowed download control message is received intact.
+        bloodswarm.peer.send_download_msg(a, bloodswarm.peer.MSG_REQUEST, req.view_of())?
+        let m = bloodswarm.peer.recv_msg(b, 1500)?
+        assert m.id == bloodswarm.peer.MSG_REQUEST
+        assert m.payload.len() == 12
+        bloodswarm.native.close_fd(a)
+        bloodswarm.native.close_fd(b)
+    }
+}
+
+test "download engine source has no file-serving send path" {
+    provide { std.sys.SystemFs } {
+        let src = std.sys.Fs.read_regular_bounded_nofollow("engine.blood", 262_144)?
+        let text = std.text.from_utf8_lossy(src.view_of())
+        assert !contains(text, "build_piece")
+        assert !contains(text, "send_msg(")
+        assert !contains(text, "listen_fd")
+        assert !contains(text, "accept_fd")
+        assert !contains(text, "seed_after_download")
+        assert !contains(text, "upload_file")
+        // The engine can receive PIECE frames, but every send must go through the
+        // allow-listed download-only choke point.
+        assert contains(text, "send_download_msg")
+        assert contains(text, "is_forbidden_download_msg")
+        assert contains(text, "refused_requests")
+    }
+}
+
+test "main UI and settings expose no upload or seeding control" {
+    provide { std.sys.SystemFs } {
+        let msrc = std.sys.Fs.read_regular_bounded_nofollow("main.blood", 536_288)?
+        let mtext = std.text.from_utf8_lossy(msrc.view_of())
+        assert !contains(mtext, "ToggleUpload")
+        assert !contains(mtext, "ToggleSeed")
+        assert !contains(mtext, "upload_enabled")
+        assert !contains(mtext, "seed_after_download")
+        assert !contains(mtext, "Set upload")
+        assert contains(mtext, "DOWNLOAD ONLY")
+        let ssrc = std.sys.Fs.read_regular_bounded_nofollow("storage.blood", 262_144)?
+        let stext = std.text.from_utf8_lossy(ssrc.view_of())
+        assert !contains(stext, "upload_enabled")
+        assert !contains(stext, "seed_after_download")
+    }
+}
+
+test "policy gate blocks unbound and default-route operation without network use" {
+    provide { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let files: Vec<bloodswarm.metainfo.BuildFile> = []
+        files.push(bloodswarm.metainfo.BuildFile { name: "gate.bin", data: Vec.filled(16384, 1u8) })
+        let raw = bloodswarm.metainfo.build_torrent("gate.bin", 16_384, files, false)?
+        let t = bloodswarm.metainfo.parse(move raw)?
+        let sel: Vec<bool> = [true]
+        // No interface: blocked before any tracker/socket.
+        let p1 = bloodswarm.engine.Policy { test_mode: false, device: "", local_ip: "", allow_http: false, allow_private: false }
+        let c1 = bloodswarm.engine.Config { torrent: t.clone(), destination: "/tmp/bloodswarm-gate-unused", selected: sel.clone(), policy: p1, extra_peers: [], trackers: ["http://127.0.0.1:1/announce"], max_peers: 1, max_duration_ms: 1000 }
+        let r1 = bloodswarm.engine.download(c1)
+        assert r1.state == bloodswarm.engine.STATE_BLOCKED
+        assert r1.peers_connected == 0 && r1.trackers_announced == 0 && r1.downloaded_bytes == 0
+        // Loopback is never accepted in production mode.
+        let p2 = bloodswarm.engine.Policy { test_mode: false, device: "lo", local_ip: "127.0.0.1", allow_http: true, allow_private: true }
+        let c2 = bloodswarm.engine.Config { torrent: t.clone(), destination: "/tmp/bloodswarm-gate-unused", selected: sel.clone(), policy: p2, extra_peers: [], trackers: ["http://127.0.0.1:1/announce"], max_peers: 1, max_duration_ms: 1000 }
+        let r2 = bloodswarm.engine.download(c2)
+        assert r2.state == bloodswarm.engine.STATE_BLOCKED
+        // Test mode refuses public endpoints even if allow_private is set.
+        let p3 = bloodswarm.engine.Policy { test_mode: true, device: "lo", local_ip: "127.0.0.1", allow_http: true, allow_private: true }
+        let ep = bloodswarm.tracker.PeerAddr { ip: [8, 8, 8, 8], port: 6881 }
+        let extra: Vec<bloodswarm.tracker.PeerAddr> = [ep]
+        let c3 = bloodswarm.engine.Config { torrent: t.clone(), destination: "/tmp/bloodswarm-gate-unused", selected: sel, policy: p3, extra_peers: extra, trackers: [], max_peers: 1, max_duration_ms: 1000 }
+        let r3 = bloodswarm.engine.download(c3)
+        assert r3.state != bloodswarm.engine.STATE_COMPLETED
+        assert r3.peers_connected == 0
+        assert r3.payload_sent_bytes == 0
+    }
+}
+
+test "tracker announce builder always reports uploaded zero" {
+    assert contains(bloodswarm.tracker.build_query_tail(1234, 99, "started"), "uploaded=0&")
+    assert contains(bloodswarm.tracker.build_query_tail(1234, 0, "completed"), "uploaded=0&")
+}

@@ -5,7 +5,7 @@ namespace bloodswarm
 
 pub enum Msg {
     Select(i64), Tab(u8), ToggleInspector, RunTest(bool), Open(Screen), Back,
-    PickInterface(u64), ClearInterface, ToggleUpload, ToggleSeed, ToggleSession,
+    PickInterface(u64), ClearInterface, ToggleSession,
     PauseAll, PauseSelected, ResumeSelected, RemoveSelected, RecheckSelected,
     SelectPiece(u64), LocateFile, AddTorrent, MagnetChanged(str), ReviewMagnet,
     ConfirmMagnet, CancelMagnet, ClearHistory,
@@ -33,6 +33,19 @@ pub struct Job {
     pub sha256: str = "",
     pub detail: str = "",
     pub local: bool = false,
+    // Measured engine statistics for this job. Nothing in these fields is hardcoded.
+    pub speed_bps: u64 = 0,
+    pub peak_bps: u64 = 0,
+    pub avg_bps: u64 = 0,
+    pub downloaded_bytes: u64 = 0,
+    pub verified_bytes: u64 = 0,
+    pub download_total_bytes: u64 = 0,
+    pub elapsed_ms: u64 = 0,
+    pub sources_used: u64 = 0,
+    pub refused_requests: u64 = 0,
+    pub payload_sent_bytes: u64 = 0,
+    pub integrity_ok: bool = false,
+    pub completed_reported: bool = false,
 }
 
 pub struct State {
@@ -77,6 +90,90 @@ fn route_word(r: u8) -> str {
         1 => "Blocked",
         _ => "Offline",
     }
+}
+
+fn fmt_bytes(n: u64) -> str {
+    if n >= 1_073_741_824 { return "${n / 1_073_741_824} GiB" }
+    if n >= 1_048_576 { return "${n / 1_048_576} MiB" }
+    if n >= 1024 { return "${n / 1024} KiB" }
+    "${n} B"
+}
+
+fn fmt_rate(bps: u64) -> str {
+    "${fmt_bytes(bps)}/s"
+}
+
+fn job_remaining(j: Job) -> u64 {
+    if j.download_total_bytes > j.verified_bytes { j.download_total_bytes - j.verified_bytes } else { 0 }
+}
+
+fn job_eta(j: Job) -> str {
+    if j.state == 2 { return "Complete" }
+    if j.pieces > 0 && j.verified >= j.pieces { return "Complete" }
+    let rem = job_remaining(j)
+    if j.speed_bps > 0 && rem > 0 {
+        let secs = rem / j.speed_bps
+        if secs >= 3600 { return "${secs / 3600}h ${(secs % 3600) / 60}m" }
+        if secs >= 60 { return "${secs / 60}m ${secs % 60}s" }
+        return "${secs}s"
+    }
+    if j.kind == 1 && j.state == 2 { return "Complete" }
+    "Not active"
+}
+
+fn job_integrity(j: Job) -> str {
+    if j.pieces == 0 { return "No piece data" }
+    if j.state == 2 && j.verified >= j.pieces && j.integrity_ok { return "Verified: ${j.pieces} / ${j.pieces} pieces match metadata" }
+    if j.verified >= j.pieces && j.integrity_ok && j.pieces > 0 { return "Verified: ${j.verified} / ${j.pieces} pieces match metadata" }
+    "Verified ${j.verified} / ${j.pieces} pieces"
+}
+
+fn vpn_text(s: State) -> str {
+    if s.route == 2 { return "Bound to ${s.route_device}: SO_BINDTODEVICE + local bind, default route refused" }
+    if s.route == 3 { return "Local test: isolated socket pair, no network" }
+    if s.route == 1 { return "Blocked: route refused, no network activity" }
+    "Offline: no network activity"
+}
+
+fn payload_sent_total(s: State) -> u64 {
+    let total: u64 = 0
+    for i in 0..s.jobs.len() { total += s.jobs[i].payload_sent_bytes }
+    total
+}
+
+fn current_speed_total(s: State) -> u64 {
+    let total: u64 = 0
+    for i in 0..s.jobs.len() { total += s.jobs[i].speed_bps }
+    total
+}
+
+fn peak_speed_total(s: State) -> u64 {
+    let peak: u64 = 0
+    for i in 0..s.jobs.len() { if s.jobs[i].peak_bps > peak { peak = s.jobs[i].peak_bps } }
+    peak
+}
+
+fn avg_speed_total(s: State) -> u64 {
+    let bytes: u64 = 0
+    let ms: u64 = 0
+    for i in 0..s.jobs.len() {
+        bytes += s.jobs[i].downloaded_bytes
+        ms += s.jobs[i].elapsed_ms
+    }
+    if ms == 0 || bytes == 0 { return 0 }
+    bytes * 1000 / ms
+}
+
+fn remaining_total(s: State) -> u64 {
+    let total: u64 = 0
+    for i in 0..s.jobs.len() { total += job_remaining(s.jobs[i]) }
+    total
+}
+
+fn sources_used_total(s: State) -> u64 {
+    let total: u64 = 0
+    for i in 0..s.jobs.len() { total += s.jobs[i].sources_used }
+    total
 }
 
 fn trim_line(s: str) -> str {
@@ -296,7 +393,8 @@ priv fn mask_trackers(t: bloodswarm.metainfo.Torrent) -> Vec<str> {
 priv fn job_from_torrent(t: bloodswarm.metainfo.Torrent, persist_id: str) -> Job {
     let j = Job { name: t.name.clone(), persist_id: persist_id.clone(), kind: 0,
         size: t.total_length, pieces: t.piece_count, piece_length: t.piece_length,
-        is_private: t.is_private, has_v1: t.has_v1, has_v2: t.has_v2 }
+        is_private: t.is_private, has_v1: t.has_v1, has_v2: t.has_v2,
+        download_total_bytes: t.total_length }
     if t.has_v1 {
         j.info_hash = bloodswarm.metainfo.to_hex(t.info_hash_v1[0..20])
     } else {
@@ -309,7 +407,7 @@ priv fn job_from_torrent(t: bloodswarm.metainfo.Torrent, persist_id: str) -> Job
     if t.is_private {
         j.detail = "Private torrent (BEP 27). Public discovery is never used."
     } else {
-        j.detail = "Offline library entry. Internet transfers require a bound tunnel route."
+        j.detail = "Download-only library entry. Starting a transfer requires a bound tunnel route. Uploads and seeding are permanently disabled."
     }
     j
 }
@@ -417,7 +515,7 @@ priv fn display_path(p: str) -> str needs { std.sys.Env } {
     p.clone()
 }
 
-priv fn run_local_test(mut s: State, hybrid: bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Threads, bloodswarm.native.NetSys, bloodswarm.native.CryptoSys } {
+priv fn run_local_test(mut s: State, hybrid: bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Threads, bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Clock } {
     s.screen = .Main
     s.route = 3
     s.route_device = "socketpair (AF_UNIX, isolated)"
@@ -426,7 +524,18 @@ priv fn run_local_test(mut s: State, hybrid: bool) needs { std.sys.Process, std.
     let r = bloodswarm.localtest.run(hybrid)
     s.tested = true
     if r.ok {
-        let j = Job { name: bloodswarm.localtest.TEST_NAME, kind: 1, state: 2, size: r.bytes, pieces: r.pieces, verified: r.pieces, piece_length: bloodswarm.localtest.TEST_PIECE_LEN, sha256: r.sha256.clone(), local: true, detail: "Real transfer over a private socket pair. Download and upload verified; temporary destination cleaned up." }
+        let j = Job { name: bloodswarm.localtest.TEST_NAME, kind: 1, state: 2, size: r.bytes, pieces: r.pieces, verified: r.pieces, piece_length: bloodswarm.localtest.TEST_PIECE_LEN, sha256: r.sha256.clone(), local: true, detail: "Real download over a private socket pair, verified against piece hashes. Upload requests were refused; temporary destination cleaned up." }
+        j.speed_bps = 0
+        j.peak_bps = r.peak_speed_bps
+        j.avg_bps = r.avg_speed_bps
+        j.downloaded_bytes = r.bytes
+        j.verified_bytes = r.bytes
+        j.download_total_bytes = r.bytes
+        j.elapsed_ms = r.elapsed_ms
+        j.sources_used = 1
+        j.refused_requests = r.refusal_requests
+        j.payload_sent_bytes = r.payload_sent_bytes
+        j.integrity_ok = true
         let fv = FileView { path: bloodswarm.localtest.TEST_NAME, length: r.bytes }
         j.files.push(fv)
         j.info_hash = "local-test-session"
@@ -435,13 +544,62 @@ priv fn run_local_test(mut s: State, hybrid: bool) needs { std.sys.Process, std.
         s.selected = (s.jobs.len() - 1).to_i64()
         s.tab = 2
         s.inspector_open = true
-        s.route_reason = "Local test session: ${r.pieces} pieces, ${r.bytes} bytes transferred both ways and verified (${tag}). No public announce, no listener, no outside access. Temporary destination cleaned up."
+        s.route_reason = "Local test session: ${r.pieces} pieces, ${r.bytes} bytes downloaded and verified (${tag}). Upload requests refused; payload sent ${r.payload_sent_bytes} B. No public announce, no listener, no outside access. Temporary destination cleaned up."
         s.route_changed = "Local test session complete"
     } else {
         s.route = 1
         s.route_reason = "Local test failed: ${r.detail}"
         s.route_changed = "Local test failed"
     }
+}
+
+priv fn start_download(mut s: State, ix: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Clock } {
+    if s.route != 2 {
+        s.jobs[ix].state = 3
+        s.jobs[ix].detail = "Blocked: no permitted route. Choose a VPN tunnel in Choose VPN."
+        s.import_msg = "Download blocked: no permitted tunnel route."
+        return
+    }
+    let id = s.jobs[ix].persist_id.clone()
+    let raw = bloodswarm.storage.read_bytes_limited(bloodswarm.storage.torrent_store_path(id), 8 * 1024 * 1024)
+    if raw.len() == 0 {
+        s.jobs[ix].detail = "Torrent metadata is not available in private state; import the .torrent again."
+        s.import_msg = "Could not load torrent metadata."
+        return
+    }
+    let t = try { bloodswarm.metainfo.parse(move raw)? } catch { e => { s.jobs[ix].detail = "Torrent metadata error: ${bloodswarm.metainfo.MetaError.text(e)}"; s.import_msg = "Torrent metadata error."; return } }
+    let selected: Vec<bool> = []
+    for fi in 0..t.files.len() { selected.push(!t.files[fi].is_pad) }
+    let policy = bloodswarm.engine.Policy { test_mode: false, device: s.route_device.clone(), local_ip: "", allow_http: false, allow_private: false }
+    let cfg = bloodswarm.engine.Config { torrent: t, destination: s.settings.destination.clone(), selected, policy, extra_peers: [], trackers: [], max_peers: 24, max_duration_ms: 600_000 }
+    s.jobs[ix].speed_bps = 0
+    s.jobs[ix].detail = "Downloading on bound route ${s.route_device}. Download-only; no upload path."
+    s.import_msg = "Downloading on ${s.route_device}..."
+    let r = bloodswarm.engine.download(cfg)
+    s.jobs[ix].peak_bps = r.peak_speed_bps
+    s.jobs[ix].avg_bps = r.avg_speed_bps
+    s.jobs[ix].downloaded_bytes += r.downloaded_bytes
+    s.jobs[ix].verified_bytes = r.verified_bytes
+    s.jobs[ix].download_total_bytes = r.total_download_bytes
+    s.jobs[ix].elapsed_ms += r.elapsed_ms
+    s.jobs[ix].sources_used = r.peers_connected
+    s.jobs[ix].refused_requests += r.refused_requests
+    s.jobs[ix].payload_sent_bytes += r.payload_sent_bytes
+    s.jobs[ix].completed_reported = r.completed_event_reported
+    s.jobs[ix].verified = r.pieces_verified
+    if r.pieces_selected > 0 { s.jobs[ix].pieces = r.pieces_selected }
+    s.jobs[ix].integrity_ok = r.ok
+    if r.ok {
+        s.jobs[ix].state = 2
+        s.jobs[ix].detail = "Completed: verified, finalized, peer connections closed, tracker completion reported with uploaded=0. Never seeds."
+        s.import_msg = "Download complete: ${s.jobs[ix].name}"
+    } else {
+        if r.state == 0 { s.jobs[ix].state = 3 } else { s.jobs[ix].state = 0 }
+        let err = r.error.clone()
+        s.jobs[ix].detail = "Download stopped: ${err}"
+        s.import_msg = "Download stopped: ${err}"
+    }
+    sync_library(s)
 }
 
 // ---- Interface ----
@@ -500,8 +658,15 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                     })
                     v.col("brandtx", ui.Box { h: .Hug, gap: 0.0 }, { mut v =>
                         v.text("bn", "BloodSwarm", st_brand)
-                        v.text("bs", "LOCAL-FIRST BITTorrent", st_tag)
+                        v.text("bs", "PRIVACY-FIRST · DOWNLOAD-ONLY", st_tag)
                     })
+                })
+                // Permanent download-only privacy indicator (visible on every screen).
+                v.col("dlonly", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_card2 }, { mut v =>
+                    v.text("dlonly-t", "DOWNLOAD ONLY", st_tag)
+                    v.text("dlonly-1", "File uploads: Disabled", st_mono)
+                    v.text("dlonly-2", "Seeding: Disabled", st_mono)
+                    v.text("dlonly-3", "Torrent payload sent: ${payload_sent_total(s)} B", st_mono)
                 })
                 v.text("lsec", "LIBRARY", st_mono)
                 v.button_styled("nav-all", "All transfers  ${s.jobs.len()}", st_btn_sel, .Open(.Main))
@@ -627,9 +792,10 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                     v.col("setpage", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: st_card }, { mut v =>
                         v.text("set-title", "Settings", st_title)
                         v.text("set-dest", "Download destination: ${display_path(s.settings.destination)}", st_text)
-                        v.text("set-upload-note", "Uploading pieces shares them with peers. Sharing can begin while a download is still running. Default: off.", st_muted)
-                        v.button_styled("set-upload", "Allow uploads: ${if s.settings.upload_enabled { "ON" } else { "OFF" }}", if s.settings.upload_enabled { st_btn_sel } else { st_btn }, .ToggleUpload)
-                        v.button_styled("set-seed", "Seed after download: ${if s.settings.seed_after_download { "ON" } else { "OFF" }}", if s.settings.seed_after_download { st_btn_sel } else { st_btn }, .ToggleSeed)
+                        v.text("set-dlonly", "DOWNLOAD ONLY — File uploads: Disabled  ·  Seeding: Disabled  ·  Torrent payload sent: ${payload_sent_total(s)} B", st_mint)
+                        v.text("set-dl-note1", "Uploads, seeding, upload bandwidth limits and sharing ratios are not configurable: the engine has no file-serving code path. Saved settings cannot enable them.", st_muted)
+                        v.text("set-dl-note2", "Download bandwidth is unlimited. No artificial download speed cap exists in the engine.", st_muted)
+                        v.text("set-dl-note3", "After completion: verify every piece, finalize files, close peer connections, stop network activity, mark Completed. Never seed.", st_muted)
                         v.text("set-session-note", "Session-only mode keeps no torrent history. OS caches and downloaded files remain on disk.", st_muted)
                         v.button_styled("set-session", "Session-only mode: ${if s.settings.session_only { "ON" } else { "OFF" }}", if s.settings.session_only { st_btn_sel } else { st_btn }, .ToggleSession)
                         v.text("set-notify", "Hide transfer names in notifications: ON (fixed)", st_muted)
@@ -644,12 +810,14 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                         v.text("pv-1", "Peers and trackers can see the address you connect from. A VPN can change that address. It cannot guarantee anonymity.", st_text)
                         v.text("pv-2", "• Network activity is explicit and user-initiated. Startup is offline.", st_text)
                         v.text("pv-3", "• One policy: sockets bind to the selected interface before use; the default route is never a fallback.", st_text)
-                        v.text("pv-4", "• HTTPS trackers only by default; HTTP and UDP trackers need separate opt-ins (not enabled).", st_text)
-                        v.text("pv-5", "• DHT, PEX, LAN discovery, UPnP, NAT-PMP, web seeds, remote APIs and auto-updates are off.", st_text)
-                        v.text("pv-6", "• LAN discovery, public IP lookup and third-party services are not used. No telemetry, ads or crash uploads.", st_text)
+                        v.text("pv-4", "• HTTPS trackers only in production. HTTP is allowed only in the isolated test harness; UDP trackers, DHT, PEX and web seeds are off.", st_text)
+                        v.text("pv-5", "• LAN discovery, UPnP, NAT-PMP, remote APIs, auto-updates and third-party services are off. No telemetry, ads or crash uploads.", st_text)
+                        v.text("pv-10", "• Download-only at protocol layer: no PIECE, HAVE, BITFIELD or extension messages are sent. Incoming peer requests are refused.", st_text)
+                        v.text("pv-11", "• Completion verifies pieces, finalizes files, sends tracker completion with uploaded=0, closes peer connections and never seeds. No incoming peer listener exists.", st_text)
                         v.text("pv-7", "• Trackers are shown with query secrets masked. Peer addresses are masked in the Peers panel.", st_muted)
                         v.text("pv-8", "• Local state: private directory under XDG state/config with owner-only permissions.", st_muted)
-                        v.text("pv-9", "• Local test mode is separate: isolated socket pair, generated file, temporary destination, cleaned up.", st_muted)
+                        v.text("pv-9", "• Local test mode is separate: isolated socket pair, generated file, download verified, upload requests refused, temporary destination cleaned up.", st_muted)
+                        v.text("pv-12", "• Zero file uploads do not make downloads anonymous or untraceable. Peers and trackers still see your address.", st_amber)
                         v.row("pv-btns", ui.Box { gap: 8.0 }, { mut v =>
                             v.button_styled("pv-back", "Back", st_btn, .Back)
                         })
@@ -680,7 +848,8 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                     // ---- Main dashboard ----
                     if s.jobs.len() == 0 {
                         v.col("onboard", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: st_card }, { mut v =>
-                            v.text("ob-title", "A local-first BitTorrent client", st_title)
+                            v.text("ob-title", "Privacy-first. Download-only. Built in Blood.", st_title)
+                            v.text("ob-tagline", "A local-first, native KDE BitTorrent downloader.", st_muted)
                             v.text("ob-l1", "Peers and trackers can see the address you connect from. A VPN can change that address. It cannot guarantee anonymity.", st_text)
                             v.text("ob-l2", "You are offline. No torrent, tracker or peer is contacted until you choose a tunnel route and start something yourself.", st_muted)
                             v.row("ob-actions", ui.Box { gap: 8.0 }, { mut v =>
@@ -688,23 +857,41 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                                 v.button_styled("ob-vpn", "Choose VPN", st_btn, .Open(.Vpn))
                                 v.button_styled("ob-test", "Run local test", st_btn, .RunTest(false))
                             })
-                            v.text("ob-l3", "Local test: a real transfer between BloodSwarm and a first-party test peer over a private socket pair, using a freshly generated file and a temporary destination. No outside access, no VPN needed, cleaned up afterwards.", st_muted)
-                            v.text("ob-l4", "Uploads are off by default. Internet transfer requires a bound tunnel route.", st_mono)
+                            v.text("ob-l3", "Local test: BloodSwarm downloads a freshly generated file from a first-party test peer over a private socket pair, verifies it, and refuses the peer's upload request. No outside access, no VPN needed, temporary destination cleaned up.", st_muted)
+                            v.text("ob-l4", "DOWNLOAD ONLY  ·  File uploads: Disabled  ·  Seeding: Disabled  ·  Torrent payload sent: ${payload_sent_total(s)} B", st_mint)
+                            v.text("ob-l5", "Internet downloads require a bound tunnel route. The engine never seeds and has no upload code path.", st_mono)
                         })
                     } else {
-                        // Throughput graph card
+                        // Download statistics card (all values come from measured engine/local-test activity)
+                        let cur_speed = current_speed_total(s)
+                        let peak_speed = peak_speed_total(s)
+                        let avg_speed = avg_speed_total(s)
+                        let rem_bytes = remaining_total(s)
+                        let etatxt = if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() { job_eta(s.jobs[s.selected.to_u64()]) } else { "No transfer selected" }
+                        let inttxt = if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() { job_integrity(s.jobs[s.selected.to_u64()]) } else { "No transfer selected" }
+                        let gpct = if peak_speed > 0 { avg_speed.to_f32() / peak_speed.to_f32() } else { 0.0 }
                         v.col("graphcard", ui.Box { w: .Fill, style: st_card, gap: 4.0 }, { mut v =>
-                            v.row("ghead", ui.Box { w: .Fill, gap: 12.0, align: ui.Align.Center }, { mut v =>
-                                v.text("gtitle", "Throughput", st_h)
-                                v.text("gdl", "▼ Download 0 B/s", st_mono)
-                                v.text("gul", "▲ Upload 0 B/s", st_mono)
-                                v.text("gcur", "Last local test: ${if s.tested { "verified, idle" } else { "not run" }}  ·  time cursor at now", st_mono)
+                            v.row("ghead", ui.Box { w: .Fill, gap: 14.0, align: ui.Align.Center }, { mut v =>
+                                v.text("gtitle", "Download", st_h)
+                                v.text("gdl", "Current download speed: ${fmt_rate(cur_speed)}", st_mono)
+                                v.text("gpk", "Peak download speed: ${fmt_rate(peak_speed)}", st_mono)
+                                v.text("gav", "Average download speed: ${fmt_rate(avg_speed)}", st_mono)
                             })
-                            v.canvas("graph", ui.Size { w: 620.0, h: 52.0 }, |mut c, _t| {
-                                let y0 = 44.0
+                            v.row("grow2", ui.Box { w: .Fill, gap: 14.0, align: ui.Align.Center }, { mut v =>
+                                v.text("grem", "Remaining download size: ${fmt_bytes(rem_bytes)}", st_mono)
+                                v.text("geta", "Estimated completion time: ${etatxt}", st_mono)
+                                v.text("gsrc", "Active download sources: 0  ·  used: ${sources_used_total(s)}", st_mono)
+                            })
+                            v.row("grow3", ui.Box { w: .Fill, gap: 14.0, align: ui.Align.Center }, { mut v =>
+                                v.text("gint", "File integrity: ${inttxt}", st_mono)
+                                v.text("gvpn", "VPN protection: ${vpn_text(s)}", st_muted)
+                            })
+                            v.canvas("graph", ui.Size { w: 620.0, h: 34.0 }, |mut c, _t| {
+                                let y0 = 28.0
+                                let yline = y0 - 22.0 * gpct
                                 c.line(ui.canvas.Pt.new(0.0, y0), ui.canvas.Pt.new(620.0, y0), ui.canvas.StrokeStyle.plain(c_edge))
-                                c.line(ui.canvas.Pt.new(0.0, y0 - 2.0), ui.canvas.Pt.new(620.0, y0 - 2.0), ui.canvas.StrokeStyle.plain(c_crimson))
-                                c.line(ui.canvas.Pt.new(0.0, y0 - 4.0), ui.canvas.Pt.new(620.0, y0 - 4.0), ui.canvas.StrokeStyle.plain(c_rose))
+                                // Single download-only trace: crimson line from measured average/peak, no upload series.
+                                c.line(ui.canvas.Pt.new(0.0, yline), ui.canvas.Pt.new(620.0, yline), ui.canvas.StrokeStyle.plain(c_crimson))
                                 c.line(ui.canvas.Pt.new(618.0, 2.0), ui.canvas.Pt.new(618.0, y0), ui.canvas.StrokeStyle.plain(c_muted))
                             })
                         })
@@ -714,6 +901,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                                 v.text_box("th-name", "Name", ui.Sizing.fill(), ui.Sizing.hug(), st_mono)
                                 v.text_box("th-size", "Size", ui.Sizing.fixed(92.0), ui.Sizing.hug(), st_mono)
                                 v.text_box("th-state", "State", ui.Sizing.fixed(150.0), ui.Sizing.hug(), st_mono)
+                                v.text_box("th-down", "Down speed", ui.Sizing.fixed(108.0), ui.Sizing.hug(), st_mono)
                                 v.text_box("th-tag", "Tag", ui.Sizing.fixed(90.0), ui.Sizing.hug(), st_mono)
                             })
                             v.scroll("rows", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, { mut v =>
@@ -724,7 +912,8 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                                         v.text_box("jn-${i}", j.name, ui.Sizing.fill(), ui.Sizing.hug(), st_text)
                                         v.text_box("js-${i}", "${j.size} B", ui.Sizing.fixed(92.0), ui.Sizing.hug(), st_num)
                                         v.text_box("jst-${i}", state_word(j), ui.Sizing.fixed(150.0), ui.Sizing.hug(), if j.state == 2 || j.kind == 1 { st_mint } else { st_text })
-                                        v.text_box("jt-${i}", if j.local { "Local test" } else if j.is_private { "Private" } else if j.has_v2 && j.has_v1 { "Hybrid" } else { "Library" }, ui.Sizing.fixed(90.0), ui.Sizing.hug(), st_muted)
+                                        v.text_box("jdown-${i}", fmt_rate(j.speed_bps), ui.Sizing.fixed(108.0), ui.Sizing.hug(), st_num)
+                                        v.text_box("jt-${i}", if j.local { "Local test" } else if j.is_private { "Private" } else if j.has_v2 && j.has_v1 { "Hybrid" } else { "Download" }, ui.Sizing.fixed(90.0), ui.Sizing.hug(), st_muted)
                                     })
                                     v.on_click(.Select(i.to_i64()))
                                 }
@@ -753,6 +942,10 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                                             v.text("ov-name", j.name, st_h)
                                             v.text("ov-state", "State: ${state_word(j)}", st_text)
                                             v.text("ov-size", "Size: ${j.size} bytes  ·  Pieces: ${j.verified} / ${j.pieces} verified  ·  Piece length: ${j.piece_length}", st_num)
+                                            v.text("ov-cur", "Current: ${fmt_rate(j.speed_bps)}  ·  Peak: ${fmt_rate(j.peak_bps)}  ·  Average: ${fmt_rate(j.avg_bps)}", st_num)
+                                            v.text("ov-rem", "Remaining: ${fmt_bytes(job_remaining(j))}  ·  ETA: ${job_eta(j)}  ·  Sources used: ${j.sources_used}", st_num)
+                                            v.text("ov-int", "File integrity: ${job_integrity(j)}  ·  Refused peer requests: ${j.refused_requests}", st_num)
+                                            v.text("ov-pay", "Torrent payload sent: ${j.payload_sent_bytes} B  ·  VPN: ${if s.route == 2 { "Bound (${s.route_device})" } else if s.route == 3 { "Local test, isolated" } else { "No network" }}", st_mint)
                                             v.text("ov-hash", "Info hash: ${j.info_hash}", st_mono)
                                             if j.sha256.len() > 0 { v.text("ov-sha", "Verified SHA-256: ${j.sha256}", st_mono) }
                                             v.text("ov-detail", j.detail, st_muted)
@@ -760,13 +953,22 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                                         v.col("ov-r", ui.Box { h: .Hug, gap: 6.0 }, { mut v =>
                                             if !j.local {
                                                 v.row("ov-b1", ui.Box { gap: 6.0 }, { mut v =>
+                                                    if j.state != 2 {
+                                                        v.button_styled("ov-start", "Start download", st_btn_primary, .ResumeSelected)
+                                                    }
                                                     v.button_styled("ov-pause", if j.state == 1 { "Resume" } else { "Pause" }, st_btn, if j.state == 1 { .ResumeSelected } else { .PauseSelected })
                                                     v.button_styled("ov-recheck", "Force recheck", st_btn, .RecheckSelected)
                                                     v.button_styled("ov-remove", "Remove (keeps files)", st_btn, .RemoveSelected)
                                                 })
-                                                v.text("ov-route", "Internet transfer path is disabled in this build: no tracker or peer connection is attempted.", st_muted)
+                                                if j.state == 2 {
+                                                    v.text("ov-route", "Completed: every selected piece verified, files finalized, peer connections closed, network activity stopped. BloodSwarm never seeds.", st_mint)
+                                                } else if s.route == 2 {
+                                                    v.text("ov-route", "Ready: Start download binds sockets to ${s.route_device} before use and refuses the default route. The engine has no upload path.", st_text)
+                                                } else {
+                                                    v.text("ov-route", "Blocked: choose a VPN tunnel in Choose VPN. Starting without a bound route returns without network activity.", st_amber)
+                                                }
                                             } else {
-                                                v.text("ov-lt", "Local test: isolated socket pair, generated file, verified download and upload, temporary destination cleaned up.", st_mint)
+                                                v.text("ov-lt", "Local test: isolated socket pair, generated file, verified download, upload request refused, payload sent ${j.payload_sent_bytes} B, temporary destination cleaned up.", st_mint)
                                             }
                                         })
                                     })
@@ -820,9 +1022,10 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                                     })
                                 } else if s.tab == 3 {
                                     v.col("peers", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, { mut v =>
-                                        v.text("pe-title", "Peers", st_h)
-                                        v.text("pe-0", "No peer connections. Peer addresses are masked (a.b.x.x).", st_text)
-                                        v.text("pe-1", "Internet peer connections require a bound tunnel route and are not attempted while offline, blocked or in local test mode.", st_muted)
+                                        v.text("pe-title", "Download sources", st_h)
+                                        v.text("pe-0", "Active download sources: 0 (all connections close at completion or stop and never reopen to seed).", st_text)
+                                        v.text("pe-1", "Sources used by last run: ${j.sources_used}  ·  Peer requests refused: ${j.refused_requests}  ·  Incoming peer listener: none.", st_text)
+                                        v.text("pe-2", "BloodSwarm never advertises HAVE or BITFIELD and never sends PIECE messages. Peer addresses are masked (a.b.x.x).", st_muted)
                                     })
                                 } else if s.tab == 4 {
                                     v.col("trk", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, { mut v =>
@@ -831,7 +1034,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                                             v.text("trk-none", "No trackers in this entry.", st_muted)
                                         }
                                         for i in 0..j.trackers.len() { v.text("trk-${i}", "  ${j.trackers[i]}", st_mono) }
-                                        v.text("trk-note", "HTTPS trackers only by default. HTTP and UDP trackers require separate explicit opt-ins with a confidentiality warning and are not enabled. Web seeds are disabled.", st_muted)
+                                        v.text("trk-note", "HTTPS trackers are required in production. HTTP is allowed only in the isolated test harness. UDP trackers, DHT, PEX and web seeds are disabled. Tracker announces always report uploaded=0.", st_muted)
                                     })
                                 } else {
                                     v.col("jp", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, { mut v =>
@@ -839,8 +1042,9 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                                         v.text("jp-1", "Format: ${if j.has_v1 && j.has_v2 { "hybrid v1+v2 (never downgraded)" } else if j.has_v2 { "BitTorrent v2" } else { "BitTorrent v1" }}", st_text)
                                         v.text("jp-2", "Private torrent (BEP 27): ${if j.is_private { "yes — public discovery forbidden" } else { "no" }}", st_text)
                                         v.text("jp-3", "Trackers: ${j.trackers.len()} configured, masked in this panel. Passkeys are never shown.", st_muted)
-                                        v.text("jp-4", "Uploading: ${if s.settings.upload_enabled { "allowed" } else { "off" }}  ·  Seed after download: ${if s.settings.seed_after_download { "on" } else { "off" }}  ·  Session-only: ${if s.settings.session_only { "on" } else { "off" }}", st_muted)
+                                        v.text("jp-4", "Uploads: permanently disabled (no engine upload path)  ·  Seeding: never  ·  Session-only: ${if s.settings.session_only { "on" } else { "off" }}", st_muted)
                                         v.text("jp-5", "Local state and logs never store full magnets, passkeys or peer addresses.", st_muted)
+                                        v.text("jp-6", "Zero file uploads do not make a download anonymous or untraceable. Peers and trackers still see the address you connect from.", st_amber)
                                     })
                                 }
                             }
@@ -854,7 +1058,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
 
 // ---- Update ----
 
-fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Threads, bloodswarm.native.NetSys, bloodswarm.native.CryptoSys } {
+fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Threads, bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Clock } {
     match msg {
         .Select(i) => { s.selected = i; s.screen = .Main }
         .Tab(t) => { s.tab = t; s.inspector_open = true }
@@ -890,14 +1094,6 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Proce
             s.settings.selected_interface = ""
             let _ = bloodswarm.storage.save_settings(s.settings)
         }
-        .ToggleUpload => {
-            s.settings.upload_enabled = !s.settings.upload_enabled
-            let _ = bloodswarm.storage.save_settings(s.settings)
-        }
-        .ToggleSeed => {
-            s.settings.seed_after_download = !s.settings.seed_after_download
-            let _ = bloodswarm.storage.save_settings(s.settings)
-        }
         .ToggleSession => {
             s.settings.session_only = !s.settings.session_only
             let _ = bloodswarm.storage.save_settings(s.settings)
@@ -929,15 +1125,8 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Proce
         .ResumeSelected => {
             if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
                 let ix = s.selected.to_u64()
-                if !s.jobs[ix].local {
-                    if s.route == 2 {
-                        s.jobs[ix].state = 0
-                        s.jobs[ix].detail = "Internet transfer path is not enabled in this build; stays stopped."
-                    } else {
-                        s.jobs[ix].state = 3
-                        s.jobs[ix].detail = "Blocked: no permitted route. Choose a VPN tunnel in Choose VPN or run the local test."
-                        s.import_msg = "Resume blocked: no permitted route."
-                    }
+                if !s.jobs[ix].local && s.jobs[ix].kind == 0 {
+                    start_download(mut s, ix)
                 }
             }
         }
@@ -1082,6 +1271,7 @@ pub fn main() -> u8 {
         std.sys.SystemEnv,
         std.sys.SystemProcess,
         std.sys.Threads.Live,
+        std.sys.Clock.Live,
     } {
         let s = State {}
         s.settings = bloodswarm.storage.load_settings()

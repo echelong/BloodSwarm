@@ -1,0 +1,548 @@
+/// HTTP/HTTPS tracker client for BloodSwarm (BEP 3 / BEP 23).
+///
+/// The tracker response is used only to obtain peer endpoints. BloodSwarm announces
+/// uploaded=0 because the engine has no upload path. Hostname resolution for a bound
+/// production route sends DNS queries through a socket bound to the chosen device.
+namespace bloodswarm.tracker
+
+pub struct PeerAddr {
+    pub ip: [u8; 4] = [0, 0, 0, 0]
+    pub port: u16 = 0
+}
+
+pub struct AnnounceResult {
+    pub ok: bool = false,
+    pub peers: Vec<PeerAddr> = [],
+    pub interval: u64 = 1800,
+    pub error: str = "",
+}
+
+pub fn parse_ipv4(s: str) -> (bool, [u8; 4]) {
+    let ip: [u8; 4] = [0, 0, 0, 0]
+    let b = std.bytes.of_str(s)
+    if b.len() == 0 || b.len() > 15 { return (false, ip) }
+    let oct: u64 = 0
+    let cur: u32 = 0
+    let digits: u32 = 0
+    for i in 0..b.len() + 1u64 {
+        if i == b.len() || b[i] == '.' {
+            if digits == 0 || oct >= 4 { return (false, ip) }
+            ip[oct] = cur.to_u8()
+            oct += 1
+            cur = 0
+            digits = 0
+            if i == b.len() { break }
+        } else {
+            let c = b[i]
+            if c < '0' || c > '9' { return (false, ip) }
+            cur = cur * 10 + (c - '0').to_u32()
+            digits += 1
+            if digits > 3 || cur > 255 { return (false, ip) }
+        }
+    }
+    (oct == 4, ip)
+}
+
+pub fn format_ipv4(ip: [u8; 4]) -> str {
+    "${ip[0]}.${ip[1]}.${ip[2]}.${ip[3]}"
+}
+
+pub fn is_loopback(ip: [u8; 4]) -> bool { ip[0] == 127 }
+
+pub fn is_private_or_local(ip: [u8; 4]) -> bool {
+    ip[0] == 127 || ip[0] == 10 || ip[0] == 0 ||
+    (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) ||
+    (ip[0] == 192 && ip[1] == 168) ||
+    (ip[0] == 169 && ip[1] == 254) ||
+    ip[0] >= 224
+}
+
+priv fn url_escape(mut out: std.bytes.Bytes, data: [u8]) {
+    let hex = "0123456789ABCDEF"
+    let hb = std.bytes.of_str(hex)
+    for i in 0..data.len() {
+        let c = data[i]
+        let safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if safe {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hb[(c >> 4).to_u64()])
+            out.push_byte(hb[(c & 0x0f).to_u64()])
+        }
+    }
+}
+
+priv fn find_sub(hay: [u8], needle: str, from: u64) -> u64 {
+    let nd = std.bytes.of_str(needle)
+    if nd.len() == 0 || hay.len() < nd.len() { return 0xFFFF_FFFF_FFFF_FFFF }
+    let mut_i = from
+    while mut_i + nd.len() <= hay.len() {
+        let mut_ok = true
+        for j in 0..nd.len() {
+            if hay[mut_i + j] != nd[j] { mut_ok = false }
+        }
+        if mut_ok { return mut_i }
+        mut_i += 1
+    }
+    0xFFFF_FFFF_FFFF_FFFF
+}
+
+struct Url {
+    https: bool = false,
+    host: str = "",
+    ip: [u8; 4] = [0, 0, 0, 0],
+    is_ip: bool = false,
+    port: u16 = 80,
+    path: str = "/",
+}
+
+priv fn parse_url(url: str) -> (bool, Url) {
+    let u = Url {}
+    let b = std.bytes.of_str(url)
+    let https_p = find_sub(b, "https://", 0)
+    let http_p = find_sub(b, "http://", 0)
+    let start: u64 = 0
+    if https_p == 0 {
+        u.https = true
+        u.port = 443
+        start = 8
+    } else if http_p == 0 {
+        u.https = false
+        u.port = 80
+        start = 7
+    } else {
+        return (false, u)
+    }
+    if start >= b.len() { return (false, u) }
+    let slash = find_sub(b, "/", start)
+    let q = find_sub(b, "?", start)
+    let mut_end = b.len()
+    if slash != 0xFFFF_FFFF_FFFF_FFFF && slash < mut_end { mut_end = slash }
+    if q != 0xFFFF_FFFF_FFFF_FFFF && q < mut_end { mut_end = q }
+    let auth = std.text.from_utf8_lossy(b[start..mut_end])
+    if auth.len() == 0 || auth.len() > 255 { return (false, u) }
+    let ab = std.bytes.of_str(auth)
+    let colon = find_sub(ab, ":", 0)
+    if colon != 0xFFFF_FFFF_FFFF_FFFF {
+        u.host = std.text.from_utf8_lossy(ab[0..colon])
+        let ps = std.text.from_utf8_lossy(ab[colon + 1..ab.len()])
+        let pb = std.bytes.of_str(ps)
+        if pb.len() == 0 || pb.len() > 5 { return (false, u) }
+        let pv: u32 = 0
+        for i in 0..pb.len() {
+            if pb[i] < '0' || pb[i] > '9' { return (false, u) }
+            pv = pv * 10 + (pb[i] - '0').to_u32()
+        }
+        if pv == 0 || pv > 65535 { return (false, u) }
+        u.port = pv.to_u16()
+    } else {
+        u.host = auth.clone()
+    }
+    if u.host.len() == 0 || u.host == "@" { return (false, u) }
+    for i in 0..u.host.len() {
+        let hb = std.bytes.of_str(u.host)
+        let c = hb[i]
+        if c == '@' || c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '#' { return (false, u) }
+    }
+    let (isip, ip) = parse_ipv4(u.host)
+    u.is_ip = isip
+    u.ip = ip
+    if mut_end < b.len() {
+        u.path = std.text.from_utf8_lossy(b[mut_end..b.len()])
+        if u.path.len() == 0 || u.path == "?" { u.path = "/" }
+    } else {
+        u.path = "/"
+    }
+    (true, u)
+}
+
+priv fn read_resolv_nameserver() -> [u8; 4] needs { std.sys.Fs } {
+    let out: [u8; 4] = [0, 0, 0, 0]
+    let txt = try { std.sys.Fs.read_regular_bounded("/etc/resolv.conf", 65_536)? } catch { _ => return out }
+    let s = std.text.from_utf8_lossy(txt.view_of())
+    let b = std.bytes.of_str(s)
+    let key = std.bytes.of_str("nameserver")
+    let start: u64 = 0
+    for i in 0..b.len() + 1u64 {
+        if i == b.len() || b[i] == '\n' {
+            let line = b[start..i]
+            if line.len() > 11 {
+                let mut_ok = true
+                for k in 0..key.len() { if line[k] != key[k] { mut_ok = false } }
+                if mut_ok && (line[10] == ' ' || line[10] == '\t') {
+                    let mut_p = 11
+                    while mut_p < line.len() && (line[mut_p] == ' ' || line[mut_p] == '\t') { mut_p += 1 }
+                    let ds = mut_p
+                    while mut_p < line.len() && line[mut_p] != ' ' && line[mut_p] != '\t' && line[mut_p] != '\r' { mut_p += 1 }
+                    let ns = std.text.from_utf8_lossy(line[ds..mut_p])
+                    let (ok, ip) = parse_ipv4(ns)
+                    if ok { return ip }
+                }
+            }
+            start = i + 1
+        }
+    }
+    out
+}
+
+/// Resolve `host` in test mode through the local test environment (`getent`).
+priv fn resolve_test_host(host: str) -> Vec<[u8; 4]> needs { std.sys.Process } {
+    let out: Vec<[u8; 4]> = []
+    let args: Vec<str> = []
+    args.push("ahostsv4")
+    args.push(host.clone())
+    let cmd = std.sys.Command { program: "getent", args, cwd: "", env: .None, stdout: .Capture, stderr: .Capture, timeout_ns: 5_000_000_000u64, raw_win_args: .None }
+    let res = try { std.sys.Process.run(cmd)? } catch { _ => return out }
+    let txt = res.stdout.clone()
+    let b = std.bytes.of_str(txt)
+    let start: u64 = 0
+    for i in 0..b.len() + 1u64 {
+        if i == b.len() || b[i] == '\n' {
+            let line = b[start..i]
+            let p: u64 = 0
+            while p < line.len() && line[p] != ' ' && line[p] != '\t' && line[p] != '\r' { p += 1 }
+            let ipstr = std.text.from_utf8_lossy(line[0..p])
+            let (ok, ip) = parse_ipv4(ipstr)
+            if ok {
+                let mut_dup = false
+                for k in 0..out.len() {
+                    if out[k][0] == ip[0] && out[k][1] == ip[1] && out[k][2] == ip[2] && out[k][3] == ip[3] { mut_dup = true }
+                }
+                if !mut_dup { out.push(ip) }
+            }
+            start = i + 1
+        }
+    }
+    out
+}
+
+/// Production DNS: send one A query on a UDP socket bound to the selected device and
+/// local address. No unbound system lookup is made.
+priv fn resolve_bound(host: str, device: str, local_ip: [u8; 4]) -> Vec<[u8; 4]> needs { bloodswarm.native.NetSys, std.sys.Fs } {
+    let out: Vec<[u8; 4]> = []
+    let ns = read_resolv_nameserver()
+    if ns[0] == 0 && ns[1] == 0 && ns[2] == 0 && ns[3] == 0 { return out }
+    if host.len() == 0 || host.len() > 253 { return out }
+    let idb = [0u8; 2]
+    let _ = try { bloodswarm.native.fill_random(mut idb[0..2])?; true } catch { _ => false }
+    let q = std.bytes.Bytes.new()
+    q.push_byte(idb[0])
+    q.push_byte(idb[1])
+    q.push_byte(0x01)
+    q.push_byte(0x00)
+    q.push_byte(0)
+    q.push_byte(1)
+    q.push_byte(0)
+    q.push_byte(0)
+    q.push_byte(0)
+    q.push_byte(0)
+    q.push_byte(0)
+    q.push_byte(0)
+    let hb = std.bytes.of_str(host)
+    let label_start: u64 = 0
+    for i in 0..hb.len() + 1u64 {
+        if i == hb.len() || hb[i] == '.' {
+            let n = i - label_start
+            if n == 0 || n > 63 { return out }
+            q.push_byte(n.to_u8())
+            for k in label_start..i { q.push_byte(hb[k]) }
+            label_start = i + 1
+        }
+    }
+    q.push_byte(0)
+    q.push_byte(0)
+    q.push_byte(1)
+    q.push_byte(0)
+    q.push_byte(1)
+    let qv = std.bytes.Bytes.into_vec(move q)
+    let fd = try { bloodswarm.native.udp_socket_v4()? } catch { _ => return out }
+    defer { bloodswarm.native.close_fd(fd) }
+    if !bloodswarm.native.try_bind_device(fd, device) { return out }
+    let bound = try { bloodswarm.native.bind_addr(fd, bloodswarm.native.sockaddr_v4(local_ip, 0))?; true } catch { _ => false }
+    if !bound { return out }
+    let connected = try { bloodswarm.native.connect_addr(fd, bloodswarm.native.sockaddr_v4(ns, 53))?; true } catch { _ => false }
+    if !connected { return out }
+    let sent = try { bloodswarm.native.NetSys.send(fd, qv.view_of(), qv.len(), 0)? } catch { _ => -1i64 }
+    if sent <= 0 { return out }
+    if !bloodswarm.native.wait_fd(fd, bloodswarm.native.POLLIN, 2500) { return out }
+    let buf = Vec.filled(1500, 0u8)
+    let n = try { bloodswarm.native.NetSys.recv(fd, mut buf[0..1500], 1500, 0)? } catch { _ => return out }
+    if n < 12 { return out }
+    let rl = n.to_u64()
+    let ancount = (buf[6].to_u32() << 8) | buf[7].to_u32()
+    let qdcount = (buf[4].to_u32() << 8) | buf[5].to_u32()
+    if (buf[0] != idb[0] || buf[1] != idb[1]) { return out }
+    let rcode = buf[3] & 0x0f
+    if rcode != 0 { return out }
+    let mut_p: u64 = 12
+    let qi: u32 = 0
+    while qi < qdcount && mut_p < rl {
+        while mut_p < rl && buf[mut_p] != 0 {
+            if buf[mut_p] >= 0xc0 { mut_p += 1; break }
+            mut_p += buf[mut_p].to_u64() + 1
+        }
+        mut_p += 1
+        mut_p += 4
+        qi += 1
+    }
+    let ai: u32 = 0
+    while ai < ancount && mut_p + 10 <= rl {
+        if buf[mut_p] >= 0xc0 {
+            mut_p += 2
+        } else {
+            while mut_p < rl && buf[mut_p] != 0 { mut_p += buf[mut_p].to_u64() + 1 }
+            mut_p += 1
+        }
+        if mut_p + 10 > rl { break }
+        let rtype = (buf[mut_p].to_u32() << 8) | buf[mut_p + 1].to_u32()
+        let rdlen = ((buf[mut_p + 8].to_u32() << 8) | buf[mut_p + 9].to_u32()).to_u64()
+        mut_p += 10
+        if mut_p + rdlen > rl { break }
+        if rtype == 1 && rdlen == 4 {
+            let ip = [buf[mut_p], buf[mut_p + 1], buf[mut_p + 2], buf[mut_p + 3]]
+            let mut_dup = false
+            for k in 0..out.len() {
+                if out[k][0] == ip[0] && out[k][1] == ip[1] && out[k][2] == ip[2] && out[k][3] == ip[3] { mut_dup = true }
+            }
+            if !mut_dup { out.push(ip) }
+        }
+        mut_p += rdlen
+        ai += 1
+    }
+    out
+}
+
+priv fn extract_body(resp: Vec<u8>) -> (bool, i32, Vec<u8>) {
+    let empty: Vec<u8> = []
+    let sep = find_sub(resp.view_of(), "\r\n\r\n", 0)
+    if sep == 0xFFFF_FFFF_FFFF_FFFF { return (false, 0, empty) }
+    let head = std.text.from_utf8_lossy(resp[0..sep])
+    let mut_status: i32 = 0
+    if head.len() >= 12 && (head[..9] == "HTTP/1.1 " || head[..9] == "HTTP/1.0 ") {
+        let sb = std.bytes.of_str(head)
+        let sp = 9
+        if sp < sb.len() && sb[sp] >= '0' && sb[sp] <= '9' {
+            mut_status = ((sb[sp] - '0').to_i32()) * 100 + ((sb[sp + 1] - '0').to_i32()) * 10 + ((sb[sp + 2] - '0').to_i32())
+        }
+    }
+    let body_start = sep + 4
+    let raw_len = resp.len() - body_start
+    // Content-Length (HTTP/1.1 identity responses from trackers).
+    let hb = std.bytes.of_str(head)
+    let cl = find_sub(hb, "content-length:", 0)
+    if cl != 0xFFFF_FFFF_FFFF_FFFF {
+        let mut_p = cl + 15
+        while mut_p < hb.len() && (hb[mut_p] == ' ' || hb[mut_p] == '\t') { mut_p += 1 }
+        let mut_len: u64 = 0
+        let mut_digits: u32 = 0
+        while mut_p < hb.len() && hb[mut_p] >= '0' && hb[mut_p] <= '9' {
+            if mut_len > 100_000_000 { return (false, mut_status, empty) }
+            mut_len = mut_len * 10 + (hb[mut_p] - '0').to_u64()
+            mut_p += 1
+            mut_digits += 1
+        }
+        if mut_digits > 0 && mut_len <= raw_len {
+            let out: Vec<u8> = []
+            for i in 0..mut_len { out.push(resp[body_start + i]) }
+            return (true, mut_status, out)
+        }
+    }
+    let out: Vec<u8> = []
+    for i in 0..raw_len { out.push(resp[body_start + i]) }
+    (true, mut_status, out)
+}
+
+priv fn fetch_http(fd: i32, host: str, path: str) -> (bool, Vec<u8>) needs { bloodswarm.native.NetSys } {
+    let empty: Vec<u8> = []
+    let req = std.bytes.Bytes.new()
+    req.push_str("GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: BloodSwarm/0.2.0-alpha.1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+    let rv = std.bytes.Bytes.into_vec(move req)
+    let sent = try { bloodswarm.native.send_all(fd, rv.view_of())?; true } catch { _ => false }
+    if !sent { return (false, empty) }
+    let resp: Vec<u8> = []
+    loop {
+        let chunk: Vec<u8> = []
+        let n = bloodswarm.native.recv_some(fd, 65_536, 2500, mut chunk)
+        if n == 0 {
+            // Could be EOF (closed) or a timeout. Either way use what arrived.
+            break
+        }
+        for i in 0..n { resp.push(chunk[i]) }
+        if resp.len() > 2_000_000 { break }
+    }
+    let (ok, status, body) = extract_body(resp)
+    (ok && status == 200, body)
+}
+
+priv fn fetch_https(fd: i32, host: str, port: u16, path: str) -> (bool, Vec<u8>) needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys } {
+    let empty: Vec<u8> = []
+    let conn = try { bloodswarm.native.tls_connect(fd, host, port)? } catch { _ => return (false, empty) }
+    defer { bloodswarm.native.tls_close(conn) }
+    let req = std.bytes.Bytes.new()
+    req.push_str("GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: BloodSwarm/0.2.0-alpha.1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+    let rv = std.bytes.Bytes.into_vec(move req)
+    let sent = try { bloodswarm.native.tls_write(conn, rv.view_of())?; true } catch { _ => false }
+    if !sent { return (false, empty) }
+    let resp: Vec<u8> = []
+    loop {
+        let chunk: Vec<u8> = []
+        let n = bloodswarm.native.tls_read_some(conn, 65_536, 2500, mut chunk)
+        if n == 0 { break }
+        for i in 0..n { resp.push(chunk[i]) }
+        if resp.len() > 2_000_000 { break }
+    }
+    let (ok, status, body) = extract_body(resp)
+    (ok && status == 200, body)
+}
+
+/// Announce to one tracker URL. `allow_http` must be explicitly true only in the
+/// isolated test swarm; production internet mode requires HTTPS.
+pub fn announce(
+    url: str, info_hash: [u8; 20], peer_id: [u8; 20],
+    downloaded: u64, left: u64, event: str,
+    allow_http: bool, test_mode: bool, device: str, local_ip: [u8; 4],
+) -> AnnounceResult needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Process, std.sys.Fs } {
+    let res = AnnounceResult {}
+    let (up, u) = parse_url(url)
+    if !up {
+        res.error = "invalid tracker URL"
+        return res
+    }
+    if !u.https && !allow_http {
+        res.error = "insecure HTTP tracker is disabled; HTTPS is required"
+        return res
+    }
+    let ips: Vec<[u8; 4]> = []
+    if u.is_ip {
+        ips.push(u.ip)
+    } else if test_mode {
+        let got = resolve_test_host(u.host)
+        for i in 0..got.len() { ips.push(got[i]) }
+    } else {
+        let got = resolve_bound(u.host, device, local_ip)
+        for i in 0..got.len() { ips.push(got[i]) }
+    }
+    if ips.len() == 0 {
+        res.error = "tracker host did not resolve through the bound resolver"
+        return res
+    }
+    let q = std.bytes.Bytes.new()
+    q.push_str(u.path)
+    let has_q = find_sub(std.bytes.of_str(u.path), "?", 0) != 0xFFFF_FFFF_FFFF_FFFF
+    if has_q { q.push_byte('&') } else { q.push_byte('?') }
+    q.push_str("info_hash=")
+    url_escape(mut q, info_hash[0..20])
+    q.push_str("&peer_id=")
+    url_escape(mut q, peer_id[0..20])
+    q.push_str("&port=0&uploaded=0&downloaded=${downloaded}&left=${left}&compact=1&event=${event}&numwant=50")
+    let path = std.bytes.Bytes.into_vec(move q)
+    let path_s = std.text.from_utf8_lossy(path.view_of())
+
+    let body: Vec<u8> = []
+    let fetched = false
+    for i in 0..ips.len() {
+        if fetched { break }
+        let fd = try { bloodswarm.native.tcp_socket()? } catch { _ => continue }
+        if !bloodswarm.native.try_bind_device(fd, device) {
+            bloodswarm.native.close_fd(fd)
+            continue
+        }
+        if !try_bind_local(fd, local_ip) {
+            bloodswarm.native.close_fd(fd)
+            continue
+        }
+        bloodswarm.native.set_tcp_syncnt(fd, 3)
+        let conn_ok = try { bloodswarm.native.connect_addr(fd, bloodswarm.native.sockaddr_v4(ips[i], u.port))?; true } catch { _ => false }
+        if !conn_ok {
+            bloodswarm.native.close_fd(fd)
+            continue
+        }
+        let (ok, b) = if u.https {
+            fetch_https(fd, u.host, u.port, path_s)
+        } else {
+            fetch_http(fd, u.host, path_s)
+        }
+        if ok {
+            for k in 0..b.len() { body.push(b[k]) }
+            fetched = true
+        }
+        bloodswarm.native.close_fd(fd)
+    }
+    if !fetched {
+        res.error = "tracker did not return an HTTP 200 response on the bound route"
+        return res
+    }
+    let doc = try { bloodswarm.bencode.parse(move body)? } catch { _ => { res.error = "tracker response is not valid bencode"; return res } }
+    if doc.nodes[doc.root].kind != .Dict {
+        res.error = "tracker response is not a dictionary"
+        return res
+    }
+    match bloodswarm.bencode.Doc.get(doc, doc.root, "failure reason") {
+        .Some(fi) => {
+            if doc.nodes[fi].kind == .Bytes {
+                res.error = std.text.from_utf8_lossy(bloodswarm.bencode.Doc.bytes(doc, fi))
+                return res
+            }
+        }
+        .None => {}
+    }
+    let iv = try { bloodswarm.bencode.Doc.get_int(doc, doc.root, "interval")? } catch { _ => 0i64 }
+    if iv > 0 && iv < 86400 { res.interval = iv.to_u64() }
+    let mut_p: Option<u64> = .None
+    match bloodswarm.bencode.Doc.get(doc, doc.root, "peers") {
+        .Some(p) => { mut_p = .Some(p) }
+        .None => {}
+    }
+    match mut_p {
+        .Some(pi) => {
+            let pn = doc.nodes[pi]
+            if pn.kind == .Bytes {
+                let pb = doc.data[pn.bytes_off..pn.bytes_off + pn.bytes_len]
+                let count = pb.len() / 6
+                let k: u64 = 0
+                while k < count {
+                    let off = k * 6
+                    let pa = PeerAddr {
+                        ip: [pb[off], pb[off + 1], pb[off + 2], pb[off + 3]],
+                        port: ((pb[off + 4].to_u32() << 8) | pb[off + 5].to_u32()).to_u16(),
+                    }
+                    if pa.port > 0 { res.peers.push(pa) }
+                    k += 1
+                }
+            } else if pn.kind == .List {
+                let n = bloodswarm.bencode.Doc.count(doc, pi)
+                if n <= 512 {
+                    for k in 0..n {
+                        let entry = try { bloodswarm.bencode.Doc.list_at(doc, pi, k)? } catch { _ => continue }
+                        if doc.nodes[entry].kind != .Dict { continue }
+                        let ip_node = bloodswarm.bencode.Doc.get(doc, entry, "ip")
+                        let ip_s = match ip_node {
+                            .Some(ni) => if doc.nodes[ni].kind == .Bytes { std.text.from_utf8_lossy(bloodswarm.bencode.Doc.bytes(doc, ni)) } else { "" },
+                            .None => "",
+                        }
+                        let (isip, ip) = parse_ipv4(ip_s)
+                        if !isip { continue }
+                        let port_i = try { bloodswarm.bencode.Doc.get_int(doc, entry, "port")? } catch { _ => 0i64 }
+                        if port_i > 0 && port_i <= 65535 {
+                            res.peers.push(PeerAddr { ip, port: port_i.to_u16() })
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    res.ok = true
+    res
+}
+
+priv fn try_bind_local(fd: i32, local_ip: [u8; 4]) -> bool needs { bloodswarm.native.NetSys } {
+    if local_ip[0] == 0 && local_ip[1] == 0 && local_ip[2] == 0 && local_ip[3] == 0 { return true }
+    try { bloodswarm.native.bind_addr(fd, bloodswarm.native.sockaddr_v4(local_ip, 0))?; true } catch { _ => false }
+}
+
+/// Build a tracker request path without a network call (for tests of report fields).
+pub fn build_query_tail(downloaded: u64, left: u64, event: str) -> str {
+    "&port=0&uploaded=0&downloaded=${downloaded}&left=${left}&compact=1&event=${event}&numwant=50"
+}

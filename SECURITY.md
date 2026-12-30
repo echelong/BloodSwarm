@@ -1,6 +1,6 @@
 # Security policy
 
-BloodSwarm is an alpha prerelease. It has not had an independent security audit. Do not deploy it for anonymous or public BitTorrent traffic, and do not treat the VPN interface selector as proof of your public IP address.
+BloodSwarm is an alpha prerelease. It has not had an independent security audit. Do not treat it as anonymous: zero file uploads do not hide your address from peers or trackers, and the VPN interface selector is not proof of your public IP address.
 
 ## Reporting a problem
 
@@ -8,20 +8,21 @@ Report suspected vulnerabilities privately through GitHub's security advisory fe
 
 ## Security model in this build
 
-- The app runs unprivileged and needs no root, daemon or permanent network service.
-- Startup is offline. The renderer and UI run in one process. Nothing is installed for autostart.
-- No internet peer, tracker, DHT, PEX, metadata or discovery code path is enabled. The app opens outbound sockets only for a local interface bind validation on an interface you explicitly select, and for the isolated local test (`socketpair(AF_UNIX)`), which has no network address.
-- Local test mode accepts no user torrent input. It generates a fresh random file and torrent, uses a private temporary directory, verifies every piece, compares the committed SHA-256, and removes its temporary files.
-- Imported torrents, magnets, tracker replies and filenames are treated as untrusted. Bencode parsing is bounded. Paths are checked for traversal, absolute paths, NUL bytes, `.`/`..` and empty components; build/parse tests cover unsafe paths and bad piece lengths.
-- State files are written under XDG directories with owner-only permissions. Full magnets are not stored; tracker query strings are masked in the interface.
-- Third-party native code is limited to system libraries (OpenSSL, graphics/input/font libraries) and the bundled `wgpu-native` v29 shared library. System TLS uses OpenSSL certificate and hostname verification when an internet TLS path is added. No internet TLS path exists in this prerelease.
+- The app runs unprivileged and needs no root, daemon or permanent network service. Startup is offline. The renderer and UI run in one process. Nothing is installed for autostart.
+- **Strictly download-only.** The peer wire sender is allow-listed to `INTERESTED`, `NOT_INTERESTED`, `REQUEST` and `CANCEL`; `PIECE`, `HAVE`, `BITFIELD`, `EXTENDED`, `CHOKE` and `UNCHOKE` are refused by `peer.send_download_msg`. Handshake reserved bits are zero. There is no incoming peer listener (`listen`/`accept` absent from the engine), no DHT, PEX, LSD, UPnP, NAT-PMP, web seed or metadata exchange. Incoming `REQUEST` is counted and ignored. Settings/CLI/state have no upload or seeding options.
+- **Tracker honesty.** Announces send `uploaded=0` and `port=0`; completion sends `event=completed` with `uploaded=0`.
+- **Network policy.** Production requires a selected non-loopback, non-default-route IPv4 interface. The engine refuses before DNS or sockets otherwise; sockets use `SO_BINDTODEVICE`, bind the selected local address and `TCP_SYNCNT=3`; production policy rejects private/loopback endpoints and requires HTTPS trackers. Test-only HTTP/private-address policy is confined to the isolated verification harness and cannot be enabled from UI or saved settings.
+- **Completion.** Verified staged files are `fsync`ed and renamed; existing destination files are refused; peers get `NOT_INTERESTED` and are closed; network activity stops; completed jobs never seed and nothing serves on restart.
+- **Parsers and paths.** Torrents, magnets, tracker replies and filenames are untrusted. Bencode parsing is bounded. Metainfo paths reject traversal, absolute paths, NUL, `.`/`..` and empty components; tests cover unsafe paths and bad piece lengths.
+- **State files.** Owner-only permissions under XDG paths. Full magnets are not stored; tracker query strings are masked in the interface.
+- **Third-party native code.** System libraries (OpenSSL, graphics/input/font) and bundled `wgpu-native` v29 only. OpenSSL certificate and hostname verification is configured for the HTTPS tracker client. libtorrent is a test dependency only and is not linked or shipped.
 
 ## Known security limitations
 
-- Internet transport policy (binding trackers, peers, DNS and UDP to the selected tunnel, rejecting private/link-local/impossible endpoints, tunnel-loss stop, DNS leak prevention) is designed and documented in `THREAT_MODEL.md` but is **not implemented**. The app stays offline for internet jobs.
-- Symlink-safe directory-relative file operations for downloading arbitrary torrent content are not implemented, because internet downloads are not implemented.
+- Real VPN tunnel behavior (HTTPS tracker, bound DNS, live leak measurement, tunnel-loss watcher) is **not verified**; no watcher stops transfers on interface loss.
+- Asynchronous disk writes and parallel verification are not implemented; disk writes happen inline.
 - The local file picker shells out to `kdialog` without a shell; arguments are passed as data.
-- Desktop trust depends on KDE and GVfs support. The installer sets the executable bit and attempts `metadata::trusted=true`; if KDE still asks, use the desktop launcher's Allow Launching action.
+- Desktop trust depends on KDE and GVfs support. The installer sets the executable bit and attempts `metadata::trusted=true`; if KDE still asks, use the launcher's Allow Launching action.
 
 ## Supported versions
 

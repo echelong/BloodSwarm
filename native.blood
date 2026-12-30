@@ -84,6 +84,10 @@ pub shareable extern service NetSys {
     fn rmdir(@ptr path: [u8]) -> i32 = "rmdir";
     fn rename(@ptr from: [u8], @ptr to: [u8]) -> i32 = "rename";
     fn chmod(@ptr path: [u8], mode: u32) -> i32 = "chmod";
+    fn creat(@ptr path: [u8], mode: u32) -> i32 = "creat";
+    fn pwrite(fd: i32, @ptr data: [u8], count: u64, offset: i64) -> i64 fails { std.os.Errno } = "pwrite";
+    fn fsync(fd: i32) -> i32 = "fsync";
+    fn ftruncate(fd: i32, length: i64) -> i32 = "ftruncate";
 }
 
 @target(os: "linux")
@@ -347,6 +351,22 @@ pub fn set_nodelay(fd: i32) needs { NetSys } {
     try { let _ = NetSys.setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, one[0..4], 4)? } catch { _ => {} }
 }
 
+/// Bound the kernel SYN retry count so a blocked peer cannot hang the caller.
+pub fn set_tcp_syncnt(fd: i32, retries: u32) needs { NetSys } {
+    let v: [u8; 4] = [
+        (retries & 0xff).to_u8(), ((retries >> 8) & 0xff).to_u8(),
+        ((retries >> 16) & 0xff).to_u8(), ((retries >> 24) & 0xff).to_u8(),
+    ]
+    try { let _ = NetSys.setsockopt(fd, IPPROTO_TCP, 7, v[0..4], 4)? } catch { _ => {} }
+}
+
+/// Return raw poll revents for one descriptor (0 on timeout or error).
+pub fn poll_events(fd: i32, events: i16, timeout_ms: i32) -> i16 needs { NetSys } {
+    let p = PollFd { fd, events, revents: 0 }
+    let rc: i32 = try { NetSys.poll(mut p, 1, timeout_ms)? } catch { _ => -1 }
+    if rc > 0 { p.revents } else { 0 }
+}
+
 pub fn bind_addr(fd: i32, addr: SockAddr) -> () needs { NetSys } fails { std.os.Errno } {
     let _ = NetSys.bind(fd, addr, addrlen_of(addr))?
 }
@@ -580,4 +600,29 @@ pub fn chmod_private(path: str) -> bool needs { NetSys } {
 pub fn chmod_file_private(path: str) -> bool needs { NetSys } {
     let a = c_path(path)
     NetSys.chmod(a.view_of(), 0o600u32) == 0
+}
+
+/// Create or truncate a private (0600) file and return its descriptor, or -1.
+pub fn fs_creat(path: str) -> i32 needs { NetSys } {
+    let z = c_path(path)
+    NetSys.creat(z.view_of(), 0o600u32)
+}
+
+pub fn fs_pwrite_all(fd: i32, data: [u8], offset: u64) -> bool needs { NetSys } {
+    let total = data.len()
+    let off: u64 = 0
+    while off < total {
+        let n: i64 = try { NetSys.pwrite(fd, data[off..total], total - off, (offset + off).to_i64())? } catch { _ => return false }
+        if n <= 0 { return false }
+        off += n.to_u64()
+    }
+    true
+}
+
+pub fn fs_ftruncate(fd: i32, length: u64) -> bool needs { NetSys } {
+    NetSys.ftruncate(fd, length.to_i64()) == 0
+}
+
+pub fn fs_fsync(fd: i32) -> bool needs { NetSys } {
+    NetSys.fsync(fd) == 0
 }

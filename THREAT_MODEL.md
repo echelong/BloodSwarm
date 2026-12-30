@@ -1,48 +1,49 @@
 # Threat model
 
-This document states what BloodSwarm protects against today and what remains a design requirement for future internet-capable builds.
+This document states what BloodSwarm protects against today and what remains unverified or a design requirement.
 
 ## Assets
 
 - The user's IP address and the fact that a torrent is active.
 - Tracker passkeys and magnet URIs, which can grant access to private trackers.
-- Local files: unrelated files in the destination, downloaded data, and settings/history.
+- Local files: unrelated files in the destination, partial downloads, and settings/history.
 - Host integrity: no root, no permanent service, no browser/JavaScript attack surface.
+- Swarm peers: they must never receive file data, pieces, metadata or discovery advertisements from BloodSwarm.
 
 ## Adversaries and inputs treated as untrusted
 
 - Torrent files, magnets, bencoded metadata, tracker replies, peer messages and filenames.
-- Saved local state on disk, which may be stale or tampered with.
+- Peers that request pieces, send malformed frames, lie about bitfields or send extension messages.
+- Saved local state on disk, which may be stale or tampered with (old upload settings are ignored).
 - Other local processes running as the same user (partial: files are owner-only, but same-user processes can read them).
-- Public swarm observers (only relevant once internet transfer exists).
+- Public swarm observers.
 
 ## Current build controls
 
-- **Offline by default.** No internet peer, tracker, DHT, PEX, DNS or metadata path exists. The only sockets created are a bind validation socket on a user-selected interface and an `AF_UNIX` socket pair for the local test.
-- **No silent fallback.** The default-route interface is refused for the route binding; IPv6 is refused.
-- **Local test isolation.** Local test accepts no external torrent input. It creates random data, a private temporary directory, binds nothing, listens nowhere, verifies every piece and the final SHA-256, and removes temporary files. It is labeled "Local test" in the banner, route and table.
-- **Bounded parsers.** Bencode limits nesting, string/key/dict/list sizes and input length. Magnet length is bounded. Peer message length is bounded to 2 MiB plus framing, with poll-based timeouts.
-- **Path checks.** Metainfo file paths are checked for absolute paths, traversal, empty components, `.` / `..`, NUL and overly long components. The build fails on unsafe paths in tests. Actual download staging with no-follow directory-relative commits is not implemented because downloads are not implemented.
-- **File permissions.** Config and state directories are created `0700` and files `0600`. Library and torrent store are written atomically enough for this single-process prerelease; crash-recovery tests are limited.
-- **Data minimization.** Full magnets are not written to state. Tracker query strings are masked in the UI. No logs contain peer data. No telemetry or crash upload exists.
-- **No privileged code.** Installation is user-local. Nothing is setuid, no polkit rule is installed, SELinux/firewall are expected to remain enabled and untouched.
-- **Visible close behavior.** The app has one window; closing it ends the process. There is no background service or tray daemon.
+- **Download-only wire layer.** `send_download_msg` allows only `INTERESTED`, `NOT_INTERESTED`, `REQUEST`, `CANCEL`; all upload-side IDs return `UploadForbidden`. The engine never builds `PIECE`/`HAVE`/`BITFIELD`/extension messages. Reserved handshake bits are zero.
+- **No listener.** No `listen`/`accept` in the engine, no incoming peer port, no DHT/PEX/UPnP/NAT-PMP/LAN discovery. Incoming `REQUEST` frames are counted and refused; `EXTENDED` is ignored.
+- **No upload switches.** Settings, CLI and saved state have no upload/seed/ratio/upload-limit field; old keys are ignored. Static regression tests fail the build if upload controls or a file-serving send path return to the scanned production files.
+- **No fabrication.** Tracker announces always report `uploaded=0` and `port=0`. The completion event reports downloaded/left totals actually verified.
+- **Kill-switch policy gate.** Before DNS or sockets: require a selected device, reject loopback, reject the default-route interface, produce explicit Blocked/Offline states, never fall back. Sockets set `SO_BINDTODEVICE`, bind the selected local IPv4 address, use `TCP_SYNCNT=3`. Production policy rejects private/loopback endpoints and requires HTTPS trackers. Test-only HTTP/private-address policy is confined to the isolated harness environment and not reachable from the UI or settings.
+- **DNS confinement (production).** A bound UDP query goes from the selected device to the resolver in `/etc/resolv.conf`. The isolated harness uses its own fixture resolver mapping; the production path is not live-tested on a real tunnel.
+- **Automatic completion.** Verified pieces are written to an exclusive staging directory (`0600` files, random name), `fsync`ed, then renamed. Existing destination files are refused before peer contact. Completion sends `NOT_INTERESTED`, closes peers, stops, marks Completed and sends the `completed` announce with `uploaded=0`. Restart restores stopped entries; no listener serves files.
+- **Bounded parsers and path checks.** Bencode limits nesting and sizes; magnet length bounded; peer message length bounded with poll timeouts. Metainfo paths reject absolute paths, traversal, empty components, `.`/`..`, NUL and overly long components. The engine refuses existing destination files and cleans staging on failure.
+- **File permissions and minimization.** Config/state directories `0700`, files `0600`. Full magnets are not written; tracker query strings are masked; no telemetry, ads or crash uploads; no peer data in logs.
+- **No privileged code.** User-local install, no setuid, no polkit, firewall/SELinux untouched.
+- **Visible close behavior.** One window; closing ends the process.
+- **Independent proof.** The libtorrent-seeded, proxy- and tcpdump-instrumented isolated test checks the complete, selective, restart and blocked-route scenarios (74/74 checks).
 
 ## Unverified or missing controls
 
-These are mandatory before any internet transfer is enabled, and are **not verified or not implemented** today:
-
-- Socket-level binding of every tracker, peer, UDP, DNS and retry path to the selected interface, including redirects and resolved addresses.
-- DNS resolution through a resolver proven to use the tunnel, and rejection of private/link-local/multicast/infrastructure endpoints.
-- Immediate stop and fresh validation on interface loss, route change, suspend/wake, and default-route changes (no post-leak detection).
-- HTTPS certificate and hostname verification for trackers (OpenSSL calls are declared, but no tracker client exists yet), explicit opt-ins with confidentiality warnings for HTTP/UDP trackers, and no redirect following to arbitrary URLs.
-- DHT/PEX opt-in with BEP 27 private enforcement and separate private peer sets; public discovery permission prompts; info-hash sharing disclosure before discovery.
-- Symlink-safe, directory-relative staging/commit, explicit overwrite consent, disk-full behavior, cancellation, and deletion behind a separate confirmation.
-- Controlled tunnel-loss and leak measurement with a second instrumented route. **UNVERIFIED** because no VPN tunnel and independent measurement setup were available.
-- Independent reference-client interoperability and independent security audit.
+- **Real VPN tunnel path.** No real tunnel existed on the development host. Production HTTPS tracker, bound-DNS resolution, interface binding and throughput were not live-tested against a real VPN; complete/selective evidence ran under the explicit isolated test policy. **UNVERIFIED**.
+- **Tunnel-loss watchers.** No runtime watcher stops transfers immediately on interface loss, route change, suspend/wake or default-route change (checks are made at start; no post-leak detection).
+- **Interface scope completeness.** Every tracker, DNS and peer socket was exercised in the isolated namespace, but the full production combination (TLS + bound DNS + redirects refusal + IPv4 filtering) still needs a real-tunnel audit.
+- **Asynchronous disk / parallel verification.** Not implemented; single-thread inline writes and verification. A crash mid-transfer leaves staged data that is cleaned on the next failed start, but crash-recovery tests are limited.
+- **HTTPS tracker verification** uses OpenSSL default trust paths and hostname checking; no live HTTPS tracker test exists.
+- **No security audit** and no fuzzing of the full peer state machine beyond bounded-parser tests.
+- **Anonymity** is out of scope: zero uploads do not hide your address from peers or trackers.
 
 ## Out of scope
 
-- Protecting against a compromised operating system, root/admin attacker, or same-user malware.
-- Anonymity guarantees. A VPN changes the address peers and trackers see; it cannot guarantee anonymity.
-- Tor transport, bridge configuration, VPN setup or kill-switch installation outside the app.
+- Protecting against a compromised OS, root/admin attacker or same-user malware.
+- Anonymity guarantees, Tor transport, VPN setup or kill-switch installation outside the app.

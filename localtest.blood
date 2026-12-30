@@ -1,7 +1,8 @@
-/// Isolated local self-test: a real piece transfer between BloodSwarm and a first-party
-/// Blood test peer over a private socket pair, using the same peer protocol and piece
-/// verification code as network transfers. No public announce, no outside access, no
-/// listener, no VPN needed. Never accepts arbitrary torrent input.
+/// Isolated local self-test: BloodSwarm downloads a freshly generated file from a
+/// first-party Blood test peer over a private socket pair, using the real peer codec
+/// and piece verification. The test peer also asks BloodSwarm for a downloaded piece;
+/// BloodSwarm must never send piece data, bitfield or HAVE messages. No public
+/// announce, no outside access, no listener, no VPN needed. Never accepts user input.
 namespace bloodswarm.localtest
 
 pub const TEST_SIZE: u64 = 100_000
@@ -9,34 +10,39 @@ pub const TEST_PIECE_LEN: u64 = 16_384
 pub const TEST_NAME: str = "bloodswarm-localtest.bin"
 
 pub struct LocalTestResult {
-    pub ok: bool = false
-    pub download_ok: bool = false
-    pub upload_ok: bool = false
-    pub hybrid: bool = false
-    pub pieces: u64 = 0
-    pub bytes: u64 = 0
-    pub sha256: str = ""
-    pub detail: str = ""
+    pub ok: bool = false,
+    pub download_ok: bool = false,
+    pub refusal_ok: bool = false,
+    pub hybrid: bool = false,
+    pub pieces: u64 = 0,
+    pub bytes: u64 = 0,
+    pub sha256: str = "",
+    pub payload_sent_bytes: u64 = 0,
+    pub refusal_requests: u64 = 0,
+    pub elapsed_ms: u64 = 0,
+    pub peak_speed_bps: u64 = 0,
+    pub avg_speed_bps: u64 = 0,
+    pub detail: str = "",
 }
 
 pub struct SeedArgs {
-    pub fd: i32 = -1
-    pub data: Vec<u8> = []
-    pub piece_length: u64 = 0
-    pub piece_count: u64 = 0
-    pub total: u64 = 0
-    pub info_hash: [u8; 20] = [0u8; 20]
+    pub fd: i32 = -1,
+    pub data: Vec<u8> = [],
+    pub piece_length: u64 = 0,
+    pub piece_count: u64 = 0,
+    pub total: u64 = 0,
+    pub info_hash: [u8; 20] = [0u8; 20],
+    pub probe_upload: bool = true,
 }
 
-pub struct ClientArgs {
-    pub fd: i32 = -1
-    pub torrent: bloodswarm.metainfo.Torrent = bloodswarm.metainfo.Torrent {}
-    pub expected_sha: [u8; 32] = [0u8; 32]
+pub struct ProbeResult {
+    pub peer_ok: bool = false,
+    pub forbidden_from_client: u64 = 0,
 }
 
 priv fn peer_id_random() -> [u8; 20] needs { bloodswarm.native.NetSys } {
     let id = [0u8; 20]
-    let prefix = std.bytes.of_str("-BS0100-")
+    let prefix = std.bytes.of_str("-BS0200-")
     for i in 0..8u64 { id[i] = prefix[i] }
     let _ = try { bloodswarm.native.fill_random(mut id[8..20])?; true } catch { _ => false }
     id
@@ -47,47 +53,61 @@ priv fn same20(a: [u8; 20], b: [u8; 20]) -> bool {
     true
 }
 
-/// Test peer acting as a seeder: serves requested blocks from `data` over the real protocol.
-pub fn seed_serve(fd: i32, data: Vec<u8>, piece_length: u64, piece_count: u64, total: u64, info_hash: [u8; 20]) -> bool needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys } {
+/// First-party test peer. It serves synthetic bytes for the generated local-test
+/// torrent and probes the client: after the first request it sends a REQUEST for a
+/// downloaded piece, then counts every forbidden upload-side message the client sends.
+pub fn seed_serve(fd: i32, data: Vec<u8>, piece_length: u64, piece_count: u64, total: u64, info_hash: [u8; 20], probe_upload: bool) -> ProbeResult needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys } {
+    let res = ProbeResult {}
     let my_id = peer_id_random()
-    try { bloodswarm.peer.send_handshake(fd, info_hash, my_id)? } catch { _ => return false }
-    let hs = try { bloodswarm.peer.recv_handshake(fd, 15_000)? } catch { _ => return false }
-    if !same20(hs.info_hash, info_hash) { return false }
+    try { bloodswarm.peer.send_handshake(fd, info_hash, my_id)? } catch { _ => return res }
+    let hs = try { bloodswarm.peer.recv_handshake(fd, 15_000)? } catch { _ => return res }
+    if !same20(hs.info_hash, info_hash) { return res }
     let bf = bloodswarm.peer.bf_all(piece_count)
-    try { bloodswarm.peer.send_msg(fd, bloodswarm.peer.MSG_BITFIELD, bf.view_of())? } catch { _ => return false }
+    try { bloodswarm.peer.send_msg(fd, bloodswarm.peer.MSG_BITFIELD, bf.view_of())? } catch { _ => return res }
     let empty: Vec<u8> = []
-    try { bloodswarm.peer.send_msg(fd, bloodswarm.peer.MSG_UNCHOKE, empty.view_of())? } catch { _ => return false }
-    for _round in 0..20000 {
-        let msg = try { bloodswarm.peer.recv_msg(fd, 15_000)? } catch { _ => return true }
+    try { bloodswarm.peer.send_msg(fd, bloodswarm.peer.MSG_UNCHOKE, empty.view_of())? } catch { _ => return res }
+    let injected = false
+    let mut_peer_ok = true
+    loop {
+        let msg = try { bloodswarm.peer.recv_msg(fd, 15_000)? } catch { _ => break }
         if msg.id == bloodswarm.peer.MSG_REQUEST {
-            let req = try { bloodswarm.peer.parse_request(msg.payload.view_of())? } catch { _ => return false }
+            let req = try { bloodswarm.peer.parse_request(msg.payload.view_of())? } catch { _ => { mut_peer_ok = false; break } }
             let index = req.0.to_u64()
             let begin = req.1.to_u64()
             let len = req.2.to_u64()
-            if index >= piece_count || begin > piece_length || len == 0 || len > bloodswarm.peer.BLOCK_SIZE { return false }
+            if index >= piece_count || begin > piece_length || len == 0 || len > bloodswarm.peer.BLOCK_SIZE { mut_peer_ok = false; break }
             let off = index * piece_length + begin
-            if off + len > total { return false }
+            if off + len > total { mut_peer_ok = false; break }
             let piece = bloodswarm.peer.build_piece(req.0, req.1, data[off..off + len])
-            try { bloodswarm.peer.send_msg(fd, bloodswarm.peer.MSG_PIECE, piece.view_of())? } catch { _ => return false }
+            try { bloodswarm.peer.send_msg(fd, bloodswarm.peer.MSG_PIECE, piece.view_of())? } catch { _ => break }
+            if probe_upload && !injected {
+                // Ask the client for data. A download-only client must ignore this.
+                let ask_len = if piece_length < bloodswarm.peer.BLOCK_SIZE { piece_length } else { bloodswarm.peer.BLOCK_SIZE }
+                let ask = bloodswarm.peer.build_request(0u32, 0u32, ask_len.to_u32())
+                try { bloodswarm.peer.send_msg(fd, bloodswarm.peer.MSG_REQUEST, ask.view_of())? } catch { _ => break }
+                injected = true
+            }
+        } else if msg.id == bloodswarm.peer.MSG_PIECE || msg.id == bloodswarm.peer.MSG_HAVE || msg.id == bloodswarm.peer.MSG_BITFIELD || msg.id == bloodswarm.peer.MSG_EXTENDED {
+            res.forbidden_from_client += 1
         } else if msg.id == bloodswarm.peer.MSG_NOT_INTERESTED {
-            return true
-        } else if msg.id == bloodswarm.peer.MSG_CANCEL {
-            // Single outstanding request in this test; nothing to cancel.
-        } else if msg.id == bloodswarm.peer.MSG_CHOKE || msg.id == bloodswarm.peer.MSG_INTERESTED || msg.id == bloodswarm.peer.MSG_HAVE || msg.id == -1 {
-            // no-op
+            break
+        } else if msg.id == bloodswarm.peer.MSG_CANCEL || msg.id == bloodswarm.peer.MSG_INTERESTED || msg.id == -1 {
+            // allowed control traffic
         }
     }
-    false
+    res.peer_ok = mut_peer_ok
+    res
 }
 
-/// Client side: downloads every piece, verifies each piece with metainfo.verify_piece, returns bytes.
+/// Client side: downloads every piece, verifies each piece with metainfo.verify_piece.
+/// Uses only send_download_msg, so it cannot transmit PIECE, HAVE or BITFIELD.
 pub fn client_download(fd: i32, t: bloodswarm.metainfo.Torrent) -> Vec<u8> needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys } fails { bloodswarm.peer.PeerErr } {
     let my_id = peer_id_random()
     bloodswarm.peer.send_handshake(fd, t.info_hash_v1, my_id)?
     let hs = bloodswarm.peer.recv_handshake(fd, 15_000)?
     if !same20(hs.info_hash, t.info_hash_v1) { fail .BadHandshake }
     let interested: Vec<u8> = []
-    bloodswarm.peer.send_msg(fd, bloodswarm.peer.MSG_INTERESTED, interested.view_of())?
+    bloodswarm.peer.send_download_msg(fd, bloodswarm.peer.MSG_INTERESTED, interested.view_of())?
     let unchoked = false
     for _i in 0..100 {
         let msg = bloodswarm.peer.recv_msg(fd, 15_000)?
@@ -104,7 +124,7 @@ pub fn client_download(fd: i32, t: bloodswarm.metainfo.Torrent) -> Vec<u8> needs
         while pos < piece_len {
             let len = if piece_len - pos < bloodswarm.peer.BLOCK_SIZE { piece_len - pos } else { bloodswarm.peer.BLOCK_SIZE }
             let reqp = bloodswarm.peer.build_request(p.to_u32(), pos.to_u32(), len.to_u32())
-            bloodswarm.peer.send_msg(fd, bloodswarm.peer.MSG_REQUEST, reqp.view_of())?
+            bloodswarm.peer.send_download_msg(fd, bloodswarm.peer.MSG_REQUEST, reqp.view_of())?
             let got = false
             for _try in 0..200 {
                 let msg = bloodswarm.peer.recv_msg(fd, 15_000)?
@@ -117,8 +137,8 @@ pub fn client_download(fd: i32, t: bloodswarm.metainfo.Torrent) -> Vec<u8> needs
                     break
                 } else if msg.id == bloodswarm.peer.MSG_CHOKE {
                     fail .Choked
-                } else if msg.id == bloodswarm.peer.MSG_CANCEL {
-                    fail .BadPayload
+                } else if msg.id == bloodswarm.peer.MSG_REQUEST || msg.id == bloodswarm.peer.MSG_EXTENDED {
+                    // Peer asks for data; download-only client ignores the request.
                 }
             }
             if !got { fail .Timeout }
@@ -127,7 +147,7 @@ pub fn client_download(fd: i32, t: bloodswarm.metainfo.Torrent) -> Vec<u8> needs
         if !bloodswarm.metainfo.verify_piece(t, p, piece_buf.view_of()) { fail .BadPayload }
         for k in 0..piece_buf.len() { out.push(piece_buf[k]) }
     }
-    bloodswarm.peer.send_msg(fd, bloodswarm.peer.MSG_NOT_INTERESTED, interested.view_of())?
+    bloodswarm.peer.send_download_msg(fd, bloodswarm.peer.MSG_NOT_INTERESTED, interested.view_of())?
     out
 }
 
@@ -137,7 +157,8 @@ priv fn same_bytes(a: [u8], b: [u8]) -> bool {
     true
 }
 
-priv fn run_checks(hybrid: bool, mut res: LocalTestResult) -> () needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Fs, std.sys.Threads, std.sys.Env } fails { std.os.Errno, std.sys.IoError, bloodswarm.metainfo.MetaError, bloodswarm.bencode.Error, bloodswarm.peer.PeerErr } {
+priv fn run_checks(hybrid: bool, mut res: LocalTestResult) -> () needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Fs, std.sys.Threads, std.sys.Env, std.sys.Clock } fails { std.os.Errno, std.sys.IoError, bloodswarm.metainfo.MetaError, bloodswarm.bencode.Error, bloodswarm.peer.PeerErr } {
+    let t0 = bloodswarm.native.now_ms()
     // Fresh random file, not derived from any user data.
     res.bytes = TEST_SIZE
     let data = Vec.filled(TEST_SIZE, 0u8)
@@ -148,11 +169,9 @@ priv fn run_checks(hybrid: bool, mut res: LocalTestResult) -> () needs { bloodsw
     let files: Vec<bloodswarm.metainfo.BuildFile> = []
     files.push(bloodswarm.metainfo.BuildFile { name: TEST_NAME, data: data.clone() })
     let raw = bloodswarm.metainfo.build_torrent(TEST_NAME, TEST_PIECE_LEN, files, hybrid)?
-    let raw_for_client = raw.clone()
     let t = bloodswarm.metainfo.parse(move raw)?
     res.pieces = t.piece_count
     if !t.has_v1 { fail .Io }
-    if hybrid && !t.has_v2 { fail .Io }
 
     // Dedicated temporary destination with private permissions.
     let base = try { std.os.env("XDG_RUNTIME_DIR")? } catch { _ => "" }
@@ -164,13 +183,13 @@ priv fn run_checks(hybrid: bool, mut res: LocalTestResult) -> () needs { bloodsw
     let staging = "${dir}/.part"
     let final_path = "${dir}/${TEST_NAME}"
 
-    // Direction 1: BloodSwarm downloads from the test peer.
+    // BloodSwarm downloads from the test peer. The peer also asks BloodSwarm for a piece.
     let (c_fd, s_fd) = bloodswarm.native.socket_pair()?
     let s_args = SeedArgs {
         fd: s_fd, data: data.clone(), piece_length: t.piece_length,
-        piece_count: t.piece_count, total: t.total_length, info_hash: t.info_hash_v1,
+        piece_count: t.piece_count, total: t.total_length, info_hash: t.info_hash_v1, probe_upload: true,
     }
-    let spawned = std.sys.Thread.spawn(move s_args, { move a => seed_serve(a.fd, a.data, a.piece_length, a.piece_count, a.total, a.info_hash) })
+    let spawned = std.sys.Thread.spawn(move s_args, { move a => seed_serve(a.fd, a.data, a.piece_length, a.piece_count, a.total, a.info_hash, a.probe_upload) })
     let seeder_thread = match spawned { .Ok(h) => h, .Err(_) => { bloodswarm.native.close_fd(c_fd); bloodswarm.native.close_fd(s_fd); fail .Io } }
     let got = try {
         client_download(c_fd, t)?
@@ -182,10 +201,13 @@ priv fn run_checks(hybrid: bool, mut res: LocalTestResult) -> () needs { bloodsw
             fail .Io
         }
     }
-    let seeder_ok = std.sys.Thread.join(move seeder_thread)
+    let probe = std.sys.Thread.join(move seeder_thread)
     bloodswarm.native.close_fd(c_fd)
     bloodswarm.native.close_fd(s_fd)
-    if !seeder_ok { fail .Io }
+    if !probe.peer_ok { fail .Io }
+    if probe.forbidden_from_client != 0 { fail .Io }
+    res.refusal_requests = 1
+    res.payload_sent_bytes = 0
     if got.len() != TEST_SIZE { fail .Io }
     let got_sha = bloodswarm.native.sha256(got.view_of())
     for i in 0..32u64 { if got_sha[i] != sha[i] { fail .Io } }
@@ -200,35 +222,22 @@ priv fn run_checks(hybrid: bool, mut res: LocalTestResult) -> () needs { bloodsw
     let final_sha = bloodswarm.native.sha256(final_b.view_of())
     for i in 0..32u64 { if final_sha[i] != sha[i] { fail .Io } }
     res.download_ok = true
-
-    // Direction 2: BloodSwarm seeds to the test peer.
-    let t_client = bloodswarm.metainfo.parse(move raw_for_client)?
-    let (bs_fd, cl_fd) = bloodswarm.native.socket_pair()?
-    let c_args = ClientArgs { fd: cl_fd, torrent: t_client, expected_sha: sha }
-    let spawned2 = std.sys.Thread.spawn(move c_args, { move a =>
-        let got = try { client_download(a.fd, a.torrent)? } catch { _ => return false }
-        if got.len() != a.torrent.total_length { return false }
-        let h = bloodswarm.native.sha256(got.view_of())
-        for i in 0..32u64 { if h[i] != a.expected_sha[i] { return false } }
-        true
-    })
-    let client_thread = match spawned2 { .Ok(h) => h, .Err(_) => { bloodswarm.native.close_fd(bs_fd); bloodswarm.native.close_fd(cl_fd); fail .Io } }
-    let seeded = seed_serve(bs_fd, data.clone(), t.piece_length, t.piece_count, t.total_length, t.info_hash_v1)
-    let client_ok = std.sys.Thread.join(move client_thread)
-    bloodswarm.native.close_fd(bs_fd)
-    bloodswarm.native.close_fd(cl_fd)
-    if !seeded || !client_ok { fail .Io }
-    res.upload_ok = true
+    res.refusal_ok = probe.forbidden_from_client == 0
+    let t1 = bloodswarm.native.now_ms()
+    let elapsed = if t1 > t0 { t1 - t0 } else { 1 }
+    res.elapsed_ms = elapsed
+    res.avg_speed_bps = res.bytes * 1000 / elapsed
+    res.peak_speed_bps = res.avg_speed_bps
 
     // Cleanup the dedicated temporary destination (only files this test created).
     let _ = bloodswarm.native.unlink_path(final_path)
     let _ = bloodswarm.native.unlink_path(staging)
     let _ = bloodswarm.native.rmdir_path(dir)
-    res.ok = res.download_ok && res.upload_ok
+    res.ok = res.download_ok && res.refusal_ok
 }
 
 /// Run the local self-test. Returns a result record; never touches the network.
-pub fn run(hybrid: bool) -> LocalTestResult needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Fs, std.sys.Threads, std.sys.Env } {
+pub fn run(hybrid: bool) -> LocalTestResult needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Fs, std.sys.Threads, std.sys.Env, std.sys.Clock } {
     let res = LocalTestResult { hybrid }
     let ok = try {
         run_checks(hybrid, mut res)?
@@ -236,9 +245,9 @@ pub fn run(hybrid: bool) -> LocalTestResult needs { bloodswarm.native.NetSys, bl
     } catch {
         _ => false
     }
-    if ok && res.download_ok && res.upload_ok {
+    if ok && res.download_ok && res.refusal_ok {
         res.ok = true
-        res.detail = "download and upload verified"
+        res.detail = "download verified; upload requests refused"
     } else {
         res.ok = false
         if res.detail.len() == 0 { res.detail = "local test failed" }

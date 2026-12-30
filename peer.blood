@@ -28,6 +28,7 @@ pub enum PeerErr {
     BadPayload,
     Choked,
     OutOfRange,
+    UploadForbidden,
 }
 
 pub fn PeerErr.text(e: PeerErr) -> str {
@@ -40,6 +41,7 @@ pub fn PeerErr.text(e: PeerErr) -> str {
         .BadPayload => "invalid peer message payload"
         .Choked => "peer choked the connection"
         .OutOfRange => "peer requested an out-of-range block"
+        .UploadForbidden => "message is forbidden by the download-only policy"
     }
 }
 
@@ -72,20 +74,13 @@ pub fn read_be32(b: [u8], off: u64) -> u32 {
     (b[off].to_u32() << 24) | (b[off + 1].to_u32() << 16) | (b[off + 2].to_u32() << 8) | b[off + 3].to_u32()
 }
 
-/// Build a 68-byte handshake. Sets the extension-protocol bit and the v2-capable bit.
+/// Build a 68-byte handshake. Reserved bits are all zero: BloodSwarm does not
+/// negotiate the extension protocol, metadata exchange, DHT, PEX or v2 metadata.
 pub fn build_handshake(info_hash: [u8; 20], peer_id: [u8; 20]) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_byte(19)
     out.push_str("BitTorrent protocol")
-    // reserved: byte 5 bit 0x10 = BEP 10 extension protocol; byte 7 bit 0x10 = BEP 52 v2.
-    out.push_byte(0)
-    out.push_byte(0)
-    out.push_byte(0)
-    out.push_byte(0)
-    out.push_byte(0)
-    out.push_byte(0x10)
-    out.push_byte(0)
-    out.push_byte(0x10)
+    for _i in 0..8u64 { out.push_byte(0) }
     out.push_bytes(info_hash[0..20])
     out.push_bytes(peer_id[0..20])
     std.bytes.Bytes.into_vec(move out)
@@ -133,6 +128,8 @@ pub fn recv_handshake(fd: i32, timeout_ms: i32) -> Handshake needs { bloodswarm.
 }
 
 /// Send one length-prefixed peer message.
+/// Low-level message writer. Only the isolated first-party test peer and protocol
+/// tests call this directly; download engine code must use send_download_msg.
 pub fn send_msg(fd: i32, id: i32, payload: [u8]) -> () needs { bloodswarm.native.NetSys } fails { PeerErr } {
     let plen = payload.len()
     if plen + 1 > MAX_MESSAGE { fail .BadLength }
@@ -145,6 +142,25 @@ pub fn send_msg(fd: i32, id: i32, payload: [u8]) -> () needs { bloodswarm.native
     frame.push_bytes(payload)
     let fv = std.bytes.Bytes.into_vec(move frame)
     try { bloodswarm.native.send_all(fd, fv.view_of())? } catch { _ => fail .Io }
+}
+
+/// The only peer-message sender allowed in the download engine. It permits exactly
+/// the control messages a download-only client needs: interested state and piece
+/// requests/cancellations. Piece data, HAVE, BITFIELD, REQUEST handling replies and
+/// extension messages are refused at this lowest practical protocol layer.
+pub fn send_download_msg(fd: i32, id: i32, payload: [u8]) -> () needs { bloodswarm.native.NetSys } fails { PeerErr } {
+    let allowed = id == MSG_INTERESTED || id == MSG_NOT_INTERESTED || id == MSG_REQUEST || id == MSG_CANCEL
+    if !allowed { fail .UploadForbidden }
+    if id == MSG_REQUEST || id == MSG_CANCEL {
+        if payload.len() != 12 { fail .BadPayload }
+    } else if payload.len() != 0 {
+        fail .BadPayload
+    }
+    send_msg(fd, id, payload)?
+}
+
+pub fn is_forbidden_download_msg(id: i32) -> bool {
+    id == MSG_PIECE || id == MSG_HAVE || id == MSG_BITFIELD || id == MSG_EXTENDED || id == MSG_UNCHOKE || id == MSG_CHOKE
 }
 
 pub fn send_keepalive(fd: i32) -> () needs { bloodswarm.native.NetSys } fails { PeerErr } {
