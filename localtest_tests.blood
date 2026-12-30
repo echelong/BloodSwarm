@@ -1,0 +1,22 @@
+namespace bloodswarm.localtest
+
+test "local test v1 transfer both directions" {
+    provide { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.SystemFs, std.sys.Threads.Live, std.sys.SystemEnv } {
+        let r = run(false)
+        assert r.ok
+        assert r.download_ok && r.upload_ok
+        assert r.pieces == 7
+        assert r.bytes == 100000
+        assert r.sha256.len() == 64
+        assert r.detail == "download and upload verified"
+    }
+}
+
+test "local test hybrid transfer both directions" {
+    provide { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.SystemFs, std.sys.Threads.Live, std.sys.SystemEnv } {
+        let r = run(true)
+        assert r.ok
+        assert r.hybrid
+        assert r.download_ok && r.upload_ok
+    }
+}

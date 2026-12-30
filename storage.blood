@@ -1,0 +1,163 @@
+/// Local state and settings for BloodSwarm. Everything stays under XDG paths with
+/// private permissions. No state file is required for the app to run.
+namespace bloodswarm.storage
+
+pub struct Settings {
+    pub destination: str = ""
+    pub selected_interface: str = ""
+    pub session_only: bool = false
+    pub hide_notifications: bool = true
+    pub upload_enabled: bool = false,
+    pub seed_after_download: bool = false
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let v = try { std.os.env(name)? } catch { _ => "" }
+    if v.len() == 0 { return fallback.clone() }
+    v
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    env_or("HOME", "/tmp")
+}
+
+pub fn config_dir() -> str needs { std.sys.Env } {
+    let x = env_or("XDG_CONFIG_HOME", "")
+    if x.len() > 0 { return "${x}/bloodswarm" }
+    "${home_dir()}/.config/bloodswarm"
+}
+
+pub fn state_dir() -> str needs { std.sys.Env } {
+    let x = env_or("XDG_STATE_HOME", "")
+    if x.len() > 0 { return "${x}/bloodswarm" }
+    "${home_dir()}/.local/state/bloodswarm"
+}
+
+pub fn downloads_dir() -> str needs { std.sys.Env } {
+    "${home_dir()}/Downloads"
+}
+
+pub fn settings_path() -> str needs { std.sys.Env } {
+    "${config_dir()}/settings.ini"
+}
+
+pub fn library_index_path() -> str needs { std.sys.Env } {
+    "${state_dir()}/library.txt"
+}
+
+pub fn torrent_store_dir() -> str needs { std.sys.Env } {
+    "${state_dir()}/torrents"
+}
+
+pub fn torrent_store_path(hex_id: str) -> str needs { std.sys.Env } {
+    "${torrent_store_dir()}/${hex_id}.torrent"
+}
+
+/// Read a bounded regular file as text; returns "" on any failure (missing file is normal).
+pub fn read_text_limited(path: str, max: u64) -> str needs { std.sys.Fs } {
+    let r = try { std.sys.Fs.read_regular_bounded(path, max)? } catch { _ => return "" }
+    std.text.from_utf8_lossy(r.view_of())
+}
+
+pub fn read_bytes_limited(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let out: Vec<u8> = []
+    let r = try { std.sys.Fs.read_regular_bounded(path, max)? } catch { _ => return out }
+    let v = r.view_of()
+    for i in 0..v.len() { out.push(v[i]) }
+    out
+}
+
+pub fn load_settings() -> Settings needs { std.sys.Env, std.sys.Fs } {
+    let s = Settings {}
+    s.destination = downloads_dir()
+    let txt = read_text_limited(settings_path(), 65_536)
+    let b = std.bytes.of_str(txt)
+    let start: u64 = 0
+    for i in 0..b.len() + 1u64 {
+        if i == b.len() || b[i] == '\n' {
+            if i > start {
+                let line = std.text.from_utf8_lossy(b[start..i])
+                let lb = std.bytes.of_str(line)
+                let eq_pos: u64 = 0xFFFF_FFFF_FFFF_FFFF
+                for k in 0..lb.len() {
+                    if lb[k] == '=' && eq_pos == 0xFFFF_FFFF_FFFF_FFFF { eq_pos = k }
+                }
+                if eq_pos != 0xFFFF_FFFF_FFFF_FFFF {
+                    let key = std.text.from_utf8_lossy(lb[0..eq_pos])
+                    let val = std.text.from_utf8_lossy(lb[eq_pos + 1..lb.len()])
+                    if key == "destination" && val.len() > 0 { s.destination = val.clone() }
+                    else if key == "selected_interface" { s.selected_interface = val.clone() }
+                    else if key == "session_only" { s.session_only = val == "1" }
+                    else if key == "hide_notifications" { s.hide_notifications = val == "1" }
+                    else if key == "upload_enabled" { s.upload_enabled = val == "1" }
+                    else if key == "seed_after_download" { s.seed_after_download = val == "1" }
+                }
+            }
+            start = i + 1
+        }
+    }
+    s
+}
+
+priv fn b01(x: bool) -> str { if x { "1" } else { "0" } }
+
+pub fn save_settings(s: Settings) -> bool needs { std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys } {
+    let dir = config_dir()
+    if !bloodswarm.native.mkdir_p(dir) { return false }
+    let out = std.bytes.Bytes.new()
+    out.push_str("destination=${s.destination}\n")
+    out.push_str("selected_interface=${s.selected_interface}\n")
+    out.push_str("session_only=${b01(s.session_only)}\n")
+    out.push_str("hide_notifications=${b01(s.hide_notifications)}\n")
+    out.push_str("upload_enabled=${b01(s.upload_enabled)}\n")
+    out.push_str("seed_after_download=${b01(s.seed_after_download)}\n")
+    let v = std.bytes.Bytes.into_vec(move out)
+    let path = settings_path()
+    let ok = try { std.sys.Fs.write_atomic(path, v.view_of())?; true } catch { _ => false }
+    if ok { let _ = bloodswarm.native.chmod_file_private(path) }
+    ok
+}
+
+/// Store a copy of a .torrent file in the private state directory for library restoration.
+pub fn store_torrent(hex_id: str, raw: [u8]) -> bool needs { std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys } {
+    if !bloodswarm.native.mkdir_p(torrent_store_dir()) { return false }
+    let path = torrent_store_path(hex_id)
+    let ok = try { std.sys.Fs.write_atomic(path, raw)?; true } catch { _ => false }
+    if ok { let _ = bloodswarm.native.chmod_file_private(path) }
+    ok
+}
+
+pub fn save_library_index(text: str) -> bool needs { std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys } {
+    if !bloodswarm.native.mkdir_p(state_dir()) { return false }
+    let path = library_index_path()
+    let b = std.bytes.of_str(text)
+    let ok = try { std.sys.Fs.write_atomic(path, b.view_of())?; true } catch { _ => false }
+    if ok { let _ = bloodswarm.native.chmod_file_private(path) }
+    ok
+}
+
+pub fn clear_library_state() -> bool needs { std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys } {
+    // Remove only state files this app created; downloaded content and settings stay.
+    let txt = read_text_limited(library_index_path(), 1_048_576)
+    let b = std.bytes.of_str(txt)
+    let start: u64 = 0
+    for i in 0..b.len() + 1u64 {
+        if i == b.len() || b[i] == '\n' {
+            if i > start {
+                let line = std.text.from_utf8_lossy(b[start..i])
+                let lb = std.bytes.of_str(line)
+                let bar_pos: u64 = 0xFFFF_FFFF_FFFF_FFFF
+                for k in 0..lb.len() {
+                    if lb[k] == '|' && bar_pos == 0xFFFF_FFFF_FFFF_FFFF { bar_pos = k }
+                }
+                if bar_pos != 0xFFFF_FFFF_FFFF_FFFF && bar_pos > 0 && bar_pos <= 128 {
+                    let id = std.text.from_utf8_lossy(lb[0..bar_pos])
+                    let _ = bloodswarm.native.unlink_path(torrent_store_path(id))
+                }
+            }
+            start = i + 1
+        }
+    }
+    let _ = bloodswarm.native.unlink_path(library_index_path())
+    true
+}
