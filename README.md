@@ -137,7 +137,7 @@ Download `bloodswarm-0.3.0-alpha.1-linux-x86_64.tar.gz` and its `SHA256SUMS` fro
 
 ## Tests
 
-`33/33` first-party Blood tests pass on the development machine: bencode 9, native 6, metainfo 6, local test 2, download-only regression 5, engine harness 1, policy 3, worker harness 1. The independent verification suite adds `193/193` checks against libtorrent, the proxy, bound DNS and `tcpdump`; the endurance suite adds `36/36`; the KDE UI + production worker integration adds `14/14`. The controlled benchmark, endurance and KDE interactive checks are documented in [TESTING.md](TESTING.md) and [CHANGELOG.md](CHANGELOG.md). GitHub Actions runs the Blood suites and the independent job; CI is not a substitute for hardware and desktop verification.
+`33/33` first-party Blood tests pass on the development machine: bencode 9, native 6, metainfo 6, local test 2, download-only regression 5, engine harness 1, policy 3, worker harness 1. The independent verification suite adds `193/193` checks against libtorrent, the proxy, bound DNS and `tcpdump`; the endurance suite adds `36/36`; the KDE UI + production worker integration adds `14/14`. The controlled benchmark, endurance and KDE interactive checks are documented in [TESTING.md](TESTING.md) and [CHANGELOG.md](CHANGELOG.md). GitHub Actions runs the Blood suites and the independent job; both jobs passed in [run 52845145206](https://github.com/echelong/BloodSwarm/actions/runs/52845145206). CI is not a substitute for hardware and desktop verification.
 
 ## License
 

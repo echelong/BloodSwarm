@@ -60,7 +60,7 @@ Coverage in `verify.py` / `testns.py`:
 - Policy matrix: default-route/dummy/ethernet/bridge/veth/loopback/wg0 accepted or refused as specified; missing interface and bind failure fail closed; no listener, no upload.
 - Worker download and recheck modes via `worker_tests.blood`, with protocol proxy and tracker accounting.
 
-CI runs this as the `independent-download-only` job; the job has not yet been observed on GitHub Actions for this release unless stated in the release notes.
+CI runs this as the `independent-download-only` job. Both GitHub Actions jobs passed for v0.3.0-alpha.1 in [run 52845145206](https://github.com/echelong/BloodSwarm/actions/runs/52845145206): `blood-tests` (parser, native, metainfo, policy, worker and download-only suites) and `independent-download-only` (this suite).
 
 ## Controlled benchmark
 
