@@ -93,7 +93,8 @@ jobs:
       - name: Independent download-only verification (libtorrent seeder, proxy, tcpdump, isolated netns)
         run: |
           BLOOD_BIN="$(command -v blood)"
-          sudo -E env "BLOODSWARM_REF_PYTHON=/tmp/refclient-venv/bin/python" "BLOODSWARM_BLOOD=$BLOOD_BIN" "BS_EVIDENCE_DIR=$RUNNER_TEMP/bloodswarm-independent-evidence"             unshare -rn /tmp/refclient-venv/bin/python tests/independent/verify.py
+          env "BLOODSWARM_REF_PYTHON=/tmp/refclient-venv/bin/python" "BLOODSWARM_BLOOD=$BLOOD_BIN" "BS_EVIDENCE_DIR=$RUNNER_TEMP/bloodswarm-independent-evidence" \
+            unshare -rn /tmp/refclient-venv/bin/python tests/independent/verify.py
 
       - name: Upload independent verification evidence
         if: always()
