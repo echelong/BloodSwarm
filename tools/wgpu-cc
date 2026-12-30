@@ -1,0 +1,9 @@
+#!/bin/sh
+# Clang wrapper used by Blood builds on Fedora: adds project-local native paths.
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+if [ "${BLOODSWARM_RELEASE_RPATH:-0}" = "1" ]; then
+  RP='$ORIGIN/../lib'
+else
+  RP="$ROOT/.native/wgpu/lib"
+fi
+exec clang -Wl,-rpath,"$RP" "$@"

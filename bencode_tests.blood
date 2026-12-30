@@ -1,0 +1,100 @@
+namespace bloodswarm.bencode
+
+fn doc_of(s: str) -> Doc fails { Error } {
+    parse(std.bytes.of_str(s))?
+}
+
+fn some_idx(o: Option<u64>) -> u64 {
+    match o {
+        .Some(v) => v,
+        .None => { assert false; 0 }
+    }
+}
+
+fn fails_parse(s: str) -> bool {
+    try {
+        let _ = doc_of(s)?
+        false
+    } catch {
+        _ => true
+    }
+}
+
+test "bencode parses integers with canonical boundaries" {
+    let d = doc_of("i0e")?
+    assert Doc.int(d, d.root) == 0
+    let d2 = doc_of("i-42e")?
+    assert Doc.int(d2, d2.root) == -42
+    let d3 = doc_of("i9223372036854775807e")?
+    assert Doc.int(d3, d3.root) == 9223372036854775807
+    let d4 = doc_of("i-9223372036854775808e")?
+    assert Doc.int(d4, d4.root) < 0
+}
+
+test "bencode rejects malformed integers" {
+    assert fails_parse("i-0e")
+    assert fails_parse("i03e")
+    assert fails_parse("ie")
+    assert fails_parse("i12")
+    assert fails_parse("i9223372036854775808e")
+}
+
+test "bencode parses byte strings and exact spans" {
+    let d = doc_of("5:hello")?
+    assert Doc.bytes(d, d.root).len() == 5
+    assert Doc.bytes(d, d.root) == std.bytes.of_str("hello").view_of()
+    assert Doc.raw(d, d.root) == std.bytes.of_str("5:hello").view_of()
+    assert fails_parse("5:hel")
+    assert fails_parse("05:hello")
+    assert fails_parse("3:abc!")
+}
+
+test "bencode parses nested lists and dicts and keeps info bytes exact" {
+    let d = doc_of("d8:announce9:http://x/4:infod6:lengthi5e4:name5:helloee")?
+    let info = some_idx(Doc.get(d, d.root, "info"))
+    assert Doc.raw(d, info) == std.bytes.of_str("d6:lengthi5e4:name5:helloe").view_of()
+    let name = some_idx(Doc.get(d, info, "name"))
+    assert Doc.bytes(d, name) == std.bytes.of_str("hello").view_of()
+}
+
+test "bencode enforces sorted unique dict keys" {
+    let unsorted = false
+    try {
+        let _ = doc_of("d1:bi1e1:ai2ee")?
+    } catch {
+        Error.UnsortedKeys => { unsorted = true },
+        _ => {}
+    }
+    assert unsorted
+    assert fails_parse("d1:ai1e1:ai2ee")
+}
+
+test "bencode bounds nesting depth" {
+    let deep = std.text.repeat("l", 40)
+    deep.push(std.text.repeat("e", 40))
+    assert fails_parse(deep)
+}
+
+test "bencode rejects trailing data and empty input" {
+    assert fails_parse("i1ei2e")
+    assert fails_parse("")
+}
+
+test "bencode canonical round trip" {
+    let src = "d3:bar4:spam3:fooi42e4:listl1:a1:bi3eee"
+    let d = doc_of(src)?
+    let out = encode_doc(d)
+    assert out == std.bytes.of_str(src).view_of()
+}
+
+test "bencode DictBuilder writes canonical sorted dict and rejects bad order" {
+    let b = DictBuilder.new()
+    b.int("a", 1)?
+    b.bytes("b", std.bytes.of_str("xy").view_of())?
+    let out = DictBuilder.finish(move b)
+    assert out == std.bytes.of_str("d1:ai1e1:b2:xye").view_of()
+    let bad = DictBuilder.new()
+    bad.int("z", 1)?
+    let r = try { bad.int("a", 2)?; false } catch { _ => true }
+    assert r
+}

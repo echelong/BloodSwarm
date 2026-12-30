@@ -1,0 +1,163 @@
+namespace bloodswarm.metainfo
+
+priv fn copy_bytes(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..b.len() { out.push(b[i]) }
+    out
+}
+
+priv fn make_data(n: u64, seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let x: u32 = (seed.to_u32() << 8) | 0x5au32
+    let i: u64 = 0
+    while i < n {
+        x = ((x.to_u64() * 1664525u64 + 1013904223u64) & 0xffffffffu64).to_u32()
+        out.push(((x >> 16) & 0xff).to_u8())
+        i += 1
+    }
+    out
+}
+
+test "v1 single-file torrent builds, parses and verifies pieces" {
+    provide { bloodswarm.native.CryptoSys } {
+        let data = make_data(70000, 3)
+        let files: Vec<BuildFile> = []
+        files.push(BuildFile { name: "bloodswarm-test.bin", data: data.clone() })
+        let raw = build_torrent("bloodswarm-test.bin", 16384, files, false)?
+        let t = parse(move raw)?
+        assert t.has_v1 && !t.has_v2
+        assert t.name == "bloodswarm-test.bin"
+        assert t.piece_length == 16384
+        assert t.total_length == 70000
+        assert t.piece_count == 5
+        assert t.files.len() == 1 && t.files[0].path == "bloodswarm-test.bin"
+        assert t.trackers.len() == 0
+        let off: u64 = 0
+        for p in 0..5 {
+            let end = if off + 16384 < 70000 { off + 16384 } else { 70000 }
+            let piece = data[off..end]
+            assert verify_piece(t, p, piece)
+            let bad = copy_bytes(piece)
+            bad[0] = bad[0] ^ 0xff
+            assert !verify_piece(t, p, bad)
+            off = end
+        }
+    }
+}
+
+test "v1 multi-file torrent parses paths and verifies cross-file pieces" {
+    provide { bloodswarm.native.CryptoSys } {
+        let a = make_data(20000, 1)
+        let b = make_data(30000, 2)
+        let files: Vec<BuildFile> = []
+        files.push(BuildFile { name: "dir/alpha.bin", data: a.clone() })
+        files.push(BuildFile { name: "dir/beta.bin", data: b.clone() })
+        let raw = build_torrent("bundle", 16384, files, false)?
+        let t = parse(move raw)?
+        assert t.has_v1 && !t.has_v2
+        assert t.name == "bundle"
+        assert t.total_length == 50000
+        assert t.piece_count == 4
+        assert t.files.len() == 2
+        assert t.files[0].path == "dir/alpha.bin" && t.files[1].path == "dir/beta.bin"
+        assert t.files[0].length == 20000 && t.files[1].offset == 20000
+        // Reassemble the stream and check every piece hash, including cross-file pieces 1 and 2.
+        let stream: Vec<u8> = []
+        for i in 0..a.len() { stream.push(a[i]) }
+        for i in 0..b.len() { stream.push(b[i]) }
+        let off: u64 = 0
+        for p in 0..4 {
+            let end = if off + 16384 < 50000 { off + 16384 } else { 50000 }
+            assert verify_piece(t, p, stream[off..end])
+            off = end
+        }
+    }
+}
+
+test "hybrid single-file torrent carries v1 and v2 verification data" {
+    provide { bloodswarm.native.CryptoSys } {
+        let data = make_data(40000, 7)
+        let files: Vec<BuildFile> = []
+        files.push(BuildFile { name: "hybrid.bin", data: data.clone() })
+        let raw = build_torrent("hybrid.bin", 16384, files, true)?
+        let t = parse(move raw)?
+        assert t.has_v1 && t.has_v2
+        assert t.piece_count == 3
+        assert t.v2_layers.len() == 1
+        assert t.v2_layers[0].len() == 3
+        assert t.total_length == 40000
+        let off: u64 = 0
+        for p in 0..3 {
+            let end = if off + 16384 < 40000 { off + 16384 } else { 40000 }
+            let piece = data[off..end]
+            assert verify_piece_v1(t, p, piece)
+            assert verify_piece_v2(t, 0, p, piece)
+            assert verify_piece(t, p, piece)
+            off = end
+        }
+        // A hybrid torrent must not downgrade: corrupt data fails.
+        let bad = copy_bytes(data[0..16384])
+        bad[100] = bad[100] ^ 0x01
+        assert !verify_piece(t, 0, bad)
+    }
+}
+
+test "magnet links parse v1 hex, base32, v2 btmh and trackers" {
+    let h = "0123456789abcdef0123456789abcdef01234567"
+    let uri = "magnet:?xt=urn:btih:${h}&dn=My+File&tr=https%3A%2F%2Ftracker.example%2Fannounce"
+    let m = parse_magnet(uri)?
+    assert m.has_v1 && !m.has_v2
+    assert to_hex(m.info_hash_v1) == h
+    assert m.name == "My File"
+    assert m.trackers.len() == 1
+    assert m.trackers[0] == "https://tracker.example/announce"
+
+    let b32 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let m2 = parse_magnet("magnet:?xt=urn:btih:${b32}")?
+    assert m2.has_v1 && to_hex(m2.info_hash_v1) == "0000000000000000000000000000000000000000"
+
+    let v2h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let m3 = parse_magnet("magnet:?xt=urn:btmh:1220${v2h}")?
+    assert m3.has_v2 && !m3.has_v1
+    assert to_hex(m3.info_hash_v2) == v2h
+
+    let bad1 = try { let _ = parse_magnet("https://example.com")?; false } catch { _ => true }
+    assert bad1
+    let bad2 = try { let _ = parse_magnet("magnet:?xt=urn:btih:zzzz")?; false } catch { _ => true }
+    assert bad2
+}
+
+test "unsafe metainfo paths and bad piece lengths are rejected" {
+    provide { bloodswarm.native.CryptoSys } {
+        let b = std.bytes.Bytes.new()
+        b.push_str("d4:infod5:filesld6:lengthi1e4:pathl2:..4:evileee4:name4:test12:piece lengthi16384e6:pieces20:")
+        for i in 0..20 { b.push_byte(0) }
+        b.push_str("eee")
+        let raw = std.bytes.Bytes.into_vec(move b)
+        let rejected = try { let _ = parse(move raw)?; false } catch { _ => true }
+        assert rejected
+
+        let b2 = std.bytes.Bytes.new()
+        b2.push_str("d4:infod6:lengthi1e4:name4:test12:piece lengthi1000e6:pieces20:")
+        for i in 0..20 { b2.push_byte(0) }
+        b2.push_str("ee")
+        let raw2 = std.bytes.Bytes.into_vec(move b2)
+        let rejected2 = try { let _ = parse(move raw2)?; false } catch { _ => true }
+        assert rejected2
+    }
+}
+
+test "safe component and relative path rules" {
+    assert safe_component("file.txt")
+    assert !safe_component("..")
+    assert !safe_component(".")
+    assert !safe_component("a/b")
+    assert !safe_component("")
+    assert !safe_component("a\\b")
+    assert safe_rel_path("dir/file.txt")
+    assert !safe_rel_path("/etc/passwd")
+    assert !safe_rel_path("../evil")
+    assert !safe_rel_path("a//b")
+    assert !safe_rel_path("a/")
+}
+

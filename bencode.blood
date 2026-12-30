@@ -1,0 +1,517 @@
+/// Bounded bencode (BEP 3) parser and canonical encoder.
+///
+/// The parser stores every value in a flat node arena that borrows slices of the
+/// input buffer. Each node keeps its exact byte span (`start`..`end`) so callers
+/// can hash the info dictionary without re-encoding it.
+namespace bloodswarm.bencode
+
+pub const MAX_DEPTH: u64 = 32
+pub const MAX_NODES: u64 = 262_144
+pub const MAX_BYTES_LEN: u64 = 64 * 1024 * 1024
+pub const NO_SIBLING: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Int,
+    Bytes,
+    List,
+    Dict,
+}
+
+@derive(Copy)
+pub enum Error {
+    UnexpectedEnd,
+    BadPrefix,
+    BadInt,
+    IntOverflow,
+    BadLength,
+    BadColon,
+    BadDepth,
+    TooManyNodes,
+    BytesTooLong,
+    TrailingData,
+    NotBytes,
+    NotInt,
+    NotList,
+    NotDict,
+    UnsortedKeys,
+    DuplicateKey,
+    MissingKey,
+    EncodeNonCanonical,
+}
+
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .UnexpectedEnd => "unexpected end of bencode data"
+        .BadPrefix => "invalid bencode prefix"
+        .BadInt => "invalid bencode integer"
+        .IntOverflow => "bencode integer out of range"
+        .BadLength => "invalid bencode string length"
+        .BadColon => "missing bencode string colon"
+        .BadDepth => "bencode nesting too deep"
+        .TooManyNodes => "bencode value has too many nodes"
+        .BytesTooLong => "bencode byte string too long"
+        .TrailingData => "trailing bytes after bencode value"
+        .NotBytes => "bencode value is not a byte string"
+        .NotInt => "bencode value is not an integer"
+        .NotList => "bencode value is not a list"
+        .NotDict => "bencode value is not a dictionary"
+        .UnsortedKeys => "bencode dictionary keys are not in strict order"
+        .DuplicateKey => "duplicate bencode dictionary key"
+        .MissingKey => "bencode dictionary key is missing"
+        .EncodeNonCanonical => "value cannot be encoded canonically"
+    }
+}
+
+@derive(Copy)
+pub struct Node {
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub kind: Kind = .Int
+    pub int_val: i64 = 0
+    /// Offset of the byte-string payload in the source buffer.
+    pub bytes_off: u64 = 0
+    pub bytes_len: u64 = 0
+    /// First child for lists (elements) and dictionaries (key node, then value node).
+    pub first_child: u64 = NO_SIBLING
+    pub last_child: u64 = NO_SIBLING
+    pub child_count: u64 = 0
+    pub next_sibling: u64 = NO_SIBLING
+}
+
+pub struct Doc {
+    pub data: Vec<u8>
+    pub nodes: Vec<Node>
+    pub root: u64 = 0
+}
+
+pub fn Doc.raw(d: Doc, idx: u64) -> [u8] {
+    let n = d.nodes[idx]
+    d.data[n.start..n.end]
+}
+
+pub fn Doc.bytes(d: Doc, idx: u64) -> [u8] {
+    let n = d.nodes[idx]
+    d.data[n.bytes_off..n.bytes_off + n.bytes_len]
+}
+
+pub fn Doc.int(d: Doc, idx: u64) -> i64 {
+    d.nodes[idx].int_val
+}
+
+fn parse_int(data: [u8], pos: u64) -> (Node, u64) fails { Error } {
+    let start = pos
+    let i = pos
+    if i >= data.len() { fail .UnexpectedEnd }
+    if data[i] != 'i' { fail .BadPrefix }
+    i += 1
+    if i >= data.len() { fail .UnexpectedEnd }
+    let neg = data[i] == '-'
+    if neg { i += 1 }
+    let digits_start = i
+    let acc: u64 = 0
+    while i < data.len() && data[i] != 'e' {
+        if !(data[i] >= '0' && data[i] <= '9') { fail .BadInt }
+        if i == digits_start && data[i] == '0' && neg { fail .BadInt }
+        if i > digits_start && data[digits_start] == '0' { fail .BadInt }
+        let dv = (data[i] - '0').to_u64()
+        if acc > 922337203685477580u64 { fail .IntOverflow }
+        acc = acc * 10 + dv
+        if acc > 9223372036854775808u64 { fail .IntOverflow }
+        i += 1
+    }
+    if i >= data.len() { fail .UnexpectedEnd }
+    if i == digits_start { fail .BadInt }
+    i += 1
+    let limit: u64 = if neg { 9223372036854775808 } else { 9223372036854775807 }
+    if acc > limit { fail .IntOverflow }
+    let val: i64 = if neg {
+        if acc == 9223372036854775808u64 { -9223372036854775807i64 - 1i64 } else { -(acc.to_i64()) }
+    } else {
+        acc.to_i64()
+    }
+    (Node { start, end: i, kind: .Int, int_val: val }, i)
+}
+
+fn parse_bytes(data: [u8], pos: u64) -> (Node, u64) fails { Error } {
+    let start = pos
+    let i = pos
+    if i >= data.len() { fail .UnexpectedEnd }
+    if data[i] < '0' || data[i] > '9' { fail .BadPrefix }
+    let len: u64 = 0
+    while i < data.len() && data[i] != ':' {
+        if !(data[i] >= '0' && data[i] <= '9') { fail .BadColon }
+        if i > start && data[start] == '0' { fail .BadLength }
+        if len > (MAX_BYTES_LEN / 10) { fail .BytesTooLong }
+        len = len * 10 + (data[i] - '0').to_u64()
+        if len > MAX_BYTES_LEN { fail .BytesTooLong }
+        i += 1
+    }
+    if i >= data.len() { fail .UnexpectedEnd }
+    i += 1
+    if len > data.len() - i { fail .UnexpectedEnd }
+    let end = i + len
+    (Node { start, end, kind: .Bytes, bytes_off: i, bytes_len: len }, end)
+}
+
+fn link_child(mut nodes: Vec<Node>, parent_first: u64, parent_last: u64, child: u64) -> (u64, u64) {
+    if parent_first == NO_SIBLING {
+        (child, child)
+    } else {
+        nodes[parent_last].next_sibling = child
+        (parent_first, child)
+    }
+}
+
+fn parse_value(data: [u8], pos: u64, depth: u64, mut nodes: Vec<Node>) -> (u64, u64) fails { Error } {
+    if pos >= data.len() { fail .UnexpectedEnd }
+    if nodes.len() >= MAX_NODES { fail .TooManyNodes }
+    let c = data[pos]
+    if c == 'i' {
+        let (n, np) = parse_int(data, pos)?
+        let idx = nodes.len()
+        nodes.push(n)
+        return (idx, np)
+    }
+    if c >= '0' && c <= '9' {
+        let (n, np) = parse_bytes(data, pos)?
+        let idx = nodes.len()
+        nodes.push(n)
+        return (idx, np)
+    }
+    if depth >= MAX_DEPTH { fail .BadDepth }
+    if c == 'l' {
+        let start = pos
+        let i = pos + 1
+        let first = NO_SIBLING
+        let last = NO_SIBLING
+        let count: u64 = 0
+        loop {
+            if i >= data.len() { fail .UnexpectedEnd }
+            if data[i] == 'e' {
+                i += 1
+                break
+            }
+            if count >= MAX_NODES { fail .TooManyNodes }
+            let (child, np) = parse_value(data, i, depth + 1, mut nodes)?
+            let (nf, nl) = link_child(mut nodes, first, last, child)
+            first = nf
+            last = nl
+            count += 1
+            i = np
+        }
+        let idx = nodes.len()
+        nodes.push(Node { start, end: i, kind: .List, first_child: first, last_child: last, child_count: count })
+        return (idx, i)
+    }
+    if c == 'd' {
+        let start = pos
+        let i = pos + 1
+        let first = NO_SIBLING
+        let last = NO_SIBLING
+        let count: u64 = 0
+        let prev_key: Vec<u8> = []
+        let has_prev = false
+        loop {
+            if i >= data.len() { fail .UnexpectedEnd }
+            if data[i] == 'e' {
+                i += 1
+                break
+            }
+            if count >= MAX_NODES { fail .TooManyNodes }
+            if data[i] < '0' || data[i] > '9' { fail .BadPrefix }
+            let (knode, np) = parse_bytes(data, i)?
+            let kidx = nodes.len()
+            nodes.push(knode)
+            let k0 = nodes[kidx]
+            let key = data[k0.bytes_off..k0.bytes_off + k0.bytes_len]
+            if has_prev {
+                let ord = std.slice.cmp(prev_key.view_of(), key)
+                if ord == .Equal { fail .DuplicateKey }
+                if ord == .Greater { fail .UnsortedKeys }
+            }
+            let nkb = std.bytes.Bytes.new()
+            nkb.push_bytes(key)
+            prev_key = std.bytes.Bytes.into_vec(move nkb)
+            has_prev = true
+            let (nf, nl) = link_child(mut nodes, first, last, kidx)
+            first = nf
+            last = nl
+            count += 1
+            i = np
+            if i >= data.len() { fail .UnexpectedEnd }
+            if data[i] == 'e' { fail .UnexpectedEnd }
+            let (vidx, vp) = parse_value(data, i, depth + 1, mut nodes)?
+            let (nf2, nl2) = link_child(mut nodes, first, last, vidx)
+            first = nf2
+            last = nl2
+            count += 1
+            i = vp
+        }
+        let idx = nodes.len()
+        nodes.push(Node { start, end: i, kind: .Dict, first_child: first, last_child: last, child_count: count })
+        return (idx, i)
+    }
+    fail .BadPrefix
+}
+
+/// Parse one complete bencode value. Rejects trailing bytes.
+pub fn parse(move data: Vec<u8>) -> Doc fails { Error } {
+    if data.is_empty() { fail .UnexpectedEnd }
+    let nodes: Vec<Node> = []
+    let (root, end) = parse_value(data.view_of(), 0, 0, mut nodes)?
+    if end != data.len() { fail .TrailingData }
+    Doc { data, nodes, root }
+}
+
+/// Parse a bencoded byte string that must hold the whole buffer.
+pub fn parse_bytes_value(data: Vec<u8>) -> Vec<u8> fails { Error } {
+    let doc = parse(data)?
+    let n = doc.nodes[doc.root]
+    if n.kind != .Bytes { fail .NotBytes }
+    doc.bytes(doc.root).to_vec()
+}
+
+/// Return the value node for dictionary `key`, if the node is a dictionary.
+pub fn Doc.get(d: Doc, dict_idx: u64, key: str) -> Option<u64> {
+    if d.nodes[dict_idx].kind != .Dict { return .None }
+    let kb = std.bytes.of_str(key)
+    let cur = d.nodes[dict_idx].first_child
+    while cur != NO_SIBLING {
+        let kn = d.nodes[cur]
+        let v = d.nodes[cur].next_sibling
+        if v == NO_SIBLING { return .None }
+        let k = d.data[kn.bytes_off..kn.bytes_off + kn.bytes_len]
+        if std.slice.cmp(k, kb.view_of()) == .Equal { return .Some(v) }
+        cur = d.nodes[v].next_sibling
+    }
+    .None
+}
+
+/// Return the value node for dictionary key `key` (bytes), if present.
+pub fn Doc.get_bytes_key(d: Doc, dict_idx: u64, key: [u8]) -> Option<u64> {
+    if d.nodes[dict_idx].kind != .Dict { return .None }
+    let cur = d.nodes[dict_idx].first_child
+    while cur != NO_SIBLING {
+        let kn = d.nodes[cur]
+        let v = d.nodes[cur].next_sibling
+        if v == NO_SIBLING { return .None }
+        let k = d.data[kn.bytes_off..kn.bytes_off + kn.bytes_len]
+        if std.slice.cmp(k, key) == .Equal { return .Some(v) }
+        cur = d.nodes[v].next_sibling
+    }
+    .None
+}
+
+pub fn Doc.get_str(d: Doc, dict_idx: u64, key: str) -> str fails { Error } {
+    let idx = match d.get(dict_idx, key) { .Some(v) => v, .None => fail .MissingKey }
+    let n = d.nodes[idx]
+    if n.kind != .Bytes { fail .NotBytes }
+    std.text.from_utf8_slice(d.data[n.bytes_off..n.bytes_off + n.bytes_len])?
+}
+
+pub fn Doc.get_int(d: Doc, dict_idx: u64, key: str) -> i64 fails { Error } {
+    let idx = match d.get(dict_idx, key) { .Some(v) => v, .None => fail .MissingKey }
+    if d.nodes[idx].kind != .Int { fail .NotInt }
+    d.nodes[idx].int_val
+}
+
+/// Number of elements in a list, or number of key/value pairs in a dictionary.
+pub fn Doc.count(d: Doc, idx: u64) -> u64 {
+    let n = d.nodes[idx]
+    match n.kind {
+        .List => n.child_count
+        .Dict => n.child_count / 2
+        _ => 0
+    }
+}
+
+/// Element `i` of a list node.
+pub fn Doc.list_at(d: Doc, list_idx: u64, i: u64) -> u64 fails { Error } {
+    let n = d.nodes[list_idx]
+    if n.kind != .List { fail .NotList }
+    if i >= n.child_count { fail .MissingKey }
+    let cur = n.first_child
+    let k: u64 = 0
+    while cur != NO_SIBLING {
+        if k == i { return cur }
+        cur = d.nodes[cur].next_sibling
+        k += 1
+    }
+    fail .MissingKey
+}
+
+/// Key node of dictionary entry `i`.
+pub fn Doc.dict_key_at(d: Doc, dict_idx: u64, i: u64) -> u64 fails { Error } {
+    let n = d.nodes[dict_idx]
+    if n.kind != .Dict { fail .NotDict }
+    if i * 2 >= n.child_count { fail .MissingKey }
+    let cur = n.first_child
+    let k: u64 = 0
+    while cur != NO_SIBLING {
+        if k == i * 2 { return cur }
+        let v = d.nodes[cur].next_sibling
+        if v == NO_SIBLING { fail .MissingKey }
+        cur = d.nodes[v].next_sibling
+        k += 2
+    }
+    fail .MissingKey
+}
+
+/// Value node of dictionary entry `i`.
+pub fn Doc.dict_value_at(d: Doc, dict_idx: u64, i: u64) -> u64 fails { Error } {
+    let key = d.dict_key_at(dict_idx, i)?
+    let v = d.nodes[key].next_sibling
+    if v == NO_SIBLING { fail .MissingKey }
+    v
+}
+
+// ---- Canonical encoding ----
+
+pub fn encode_int(mut out: std.bytes.Bytes, n: i64) {
+    out.push_byte('i')
+    out.push_i64(n)
+    out.push_byte('e')
+}
+
+pub fn encode_bytes(mut out: std.bytes.Bytes, b: [u8]) {
+    out.push_u64(b.len())
+    out.push_byte(':')
+    out.push_bytes(b)
+}
+
+pub fn encode_str(mut out: std.bytes.Bytes, s: str) {
+    let b = std.bytes.of_str(s)
+    encode_bytes(mut out, b.view_of())
+}
+
+/// Encode a parsed document from its root. The source must already be canonical.
+pub fn encode_doc(d: Doc) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    encode_node(d, d.root, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn encode_node(d: Doc, idx: u64, mut out: std.bytes.Bytes) {
+    let n = d.nodes[idx]
+    match n.kind {
+        .Int => encode_int(mut out, n.int_val),
+        .Bytes => encode_bytes(mut out, d.data[n.bytes_off..n.bytes_off + n.bytes_len]),
+        .List => {
+            out.push_byte('l')
+            let cur = n.first_child
+            while cur != NO_SIBLING {
+                encode_node(d, cur, mut out)
+                cur = d.nodes[cur].next_sibling
+            }
+            out.push_byte('e')
+        }
+        .Dict => {
+            out.push_byte('d')
+            let cur = n.first_child
+            while cur != NO_SIBLING {
+                let v = d.nodes[cur].next_sibling
+                if v == NO_SIBLING { break }
+                encode_node(d, cur, mut out)
+                encode_node(d, v, mut out)
+                cur = d.nodes[v].next_sibling
+            }
+            out.push_byte('e')
+        }
+    }
+}
+
+/// Builder for canonical dictionaries: entries must be added in byte order.
+pub struct DictBuilder {
+    pub buf: std.bytes.Bytes
+    priv last_key: Vec<u8>
+    priv has_last: bool = false
+}
+
+pub fn DictBuilder.new() -> DictBuilder {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('d')
+    DictBuilder { buf: b, last_key: [] }
+}
+
+fn check_key_order(k: [u8], last: [u8], has_last: bool) -> () fails { Error } {
+    if has_last {
+        match std.slice.cmp(last, k) {
+            .Less => {}
+            .Equal => fail .DuplicateKey,
+            .Greater => fail .UnsortedKeys,
+        }
+    }
+    ()
+}
+
+fn keep_key(mut b: DictBuilder, key: str) -> () {
+    let kb = std.bytes.of_str(key)
+    check_key_order_or_trap(kb.view_of(), b.last_key.view_of(), b.has_last)
+    b.last_key = kb
+    b.has_last = true
+}
+
+priv fn check_key_order_or_trap(k: [u8], last: [u8], has_last: bool) {
+    if has_last {
+        match std.slice.cmp(last, k) {
+            .Less => {}
+            .Equal => assert false
+            .Greater => assert false
+        }
+    }
+    ()
+}
+
+/// Append a key with an integer value.
+pub fn DictBuilder.int(mut b: DictBuilder, key: str, n: i64) -> () fails { Error } {
+    let kb = std.bytes.of_str(key)
+    check_key_order(kb.view_of(), b.last_key.view_of(), b.has_last)?
+    encode_bytes(mut b.buf, kb.view_of())
+    encode_int(mut b.buf, n)
+    keep_key(mut b, key)
+}
+
+/// Append a key with a byte-string value.
+pub fn DictBuilder.bytes(mut b: DictBuilder, key: str, value: [u8]) -> () fails { Error } {
+    let kb = std.bytes.of_str(key)
+    check_key_order(kb.view_of(), b.last_key.view_of(), b.has_last)?
+    encode_bytes(mut b.buf, kb.view_of())
+    encode_bytes(mut b.buf, value)
+    keep_key(mut b, key)
+}
+
+/// Append a key whose value is already encoded in `raw_value`.
+pub fn DictBuilder.raw(mut b: DictBuilder, key: str, raw_value: [u8]) -> () fails { Error } {
+    let kb = std.bytes.of_str(key)
+    check_key_order(kb.view_of(), b.last_key.view_of(), b.has_last)?
+    encode_bytes(mut b.buf, kb.view_of())
+    b.buf.push_bytes(raw_value)
+    keep_key(mut b, key)
+}
+
+/// Append a key whose raw bytes are not UTF-8 (for binary keys such as v2 piece layer roots).
+pub fn DictBuilder.raw_key_bytes(mut b: DictBuilder, key: [u8], raw_value: [u8]) -> () fails { Error } {
+    check_key_order(key, b.last_key.view_of(), b.has_last)?
+    encode_bytes(mut b.buf, key)
+    b.buf.push_bytes(raw_value)
+    let kb = Vec.filled(key.len(), 0u8)
+    for i in 0..key.len() { kb[i] = key[i] }
+    b.last_key = kb
+    b.has_last = true
+}
+
+/// Close the dictionary and return its bytes.
+pub fn DictBuilder.finish(move b: DictBuilder) -> Vec<u8> {
+    b.buf.push_byte('e')
+    std.bytes.Bytes.into_vec(move b.buf)
+}
+
+/// Build a canonical list from pre-encoded values.
+pub fn encode_list(items: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('l')
+    for it in items { out.push_bytes(it.view_of()) }
+    out.push_byte('e')
+    std.bytes.Bytes.into_vec(move out)
+}

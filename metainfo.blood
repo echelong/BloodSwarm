@@ -1,0 +1,983 @@
+/// BitTorrent metainfo (BEP 3 v1, BEP 52 v2 and hybrid), magnet links and torrent creation.
+///
+/// All parsing is bounded by the bencode arena limits. Names and paths are validated as
+/// untrusted data before any file is touched.
+namespace bloodswarm.metainfo
+
+pub const MAX_FILES: u64 = 4096
+pub const MAX_TOTAL_LENGTH: u64 = 16 * 1024 * 1024 * 1024 * 1024
+pub const MAX_PIECE_LENGTH: u64 = 16 * 1024 * 1024
+pub const MIN_PIECE_LENGTH: u64 = 16 * 1024
+pub const BLOCK_SIZE: u64 = 16 * 1024
+
+@derive(Copy)
+pub enum MetaError {
+    BadBencode,
+    NotDictionary,
+    MissingInfo,
+    MissingName,
+    BadName,
+    BadPieceLength,
+    BadLength,
+    BadPieces,
+    BadFiles,
+    BadPath,
+    TooManyFiles,
+    TooLarge,
+    BadV2,
+    BadMagnet,
+    BadEncoding,
+    Unsupported,
+}
+
+pub fn MetaError.text(e: MetaError) -> str {
+    match e {
+        .BadBencode => "invalid bencode"
+        .NotDictionary => "metainfo root is not a dictionary"
+        .MissingInfo => "metainfo has no info dictionary"
+        .MissingName => "metainfo has no name"
+        .BadName => "unsafe or invalid torrent name"
+        .BadPieceLength => "invalid piece length"
+        .BadLength => "invalid file length"
+        .BadPieces => "invalid pieces field"
+        .BadFiles => "invalid files list"
+        .BadPath => "unsafe or invalid file path in torrent"
+        .TooManyFiles => "torrent has too many files"
+        .TooLarge => "torrent length exceeds supported limit"
+        .BadV2 => "invalid BitTorrent v2 metadata"
+        .BadMagnet => "invalid magnet link"
+        .BadEncoding => "invalid text encoding"
+        .Unsupported => "unsupported metainfo feature"
+    }
+}
+
+pub struct FileEntry {
+    pub path: str = ""
+    pub length: u64 = 0
+    pub offset: u64 = 0
+    pub is_pad: bool = false
+    pub first_piece: u64 = 0
+    pub piece_count: u64 = 0
+    pub has_root: bool = false
+    pub pieces_root: [u8; 32] = [0u8; 32]
+}
+
+pub struct Torrent {
+    pub name: str = ""
+    pub piece_length: u64 = 0
+    pub total_length: u64 = 0
+    pub files: Vec<FileEntry> = []
+    pub pieces: Vec<u8> = []
+    pub piece_count: u64 = 0
+    pub has_v1: bool = false
+    pub info_hash_v1: [u8; 20] = [0u8; 20]
+    pub has_v2: bool = false
+    pub info_hash_v2: [u8; 32] = [0u8; 32]
+    pub is_private: bool = false
+    pub announce: str = ""
+    pub trackers: Vec<str> = []
+    pub source: str = ""
+    /// Per-file v2 piece layer hashes (empty when no layer is available).
+    pub v2_layers: Vec<Vec<[u8; 32]>> = []
+}
+
+pub struct Magnet {
+    pub name: str = ""
+    pub has_v1: bool = false
+    pub info_hash_v1: [u8; 20] = [0u8; 20]
+    pub has_v2: bool = false
+    pub info_hash_v2: [u8; 32] = [0u8; 32]
+    pub trackers: Vec<str> = []
+    pub raw: str = ""
+}
+
+pub struct BuildFile {
+    pub name: str = ""
+    pub data: Vec<u8> = []
+}
+
+priv fn sha1_of(data: [u8]) -> [u8; 20] needs { bloodswarm.native.CryptoSys } {
+    bloodswarm.native.sha1(data)
+}
+
+priv fn sha256_of(data: [u8]) -> [u8; 32] needs { bloodswarm.native.CryptoSys } {
+    bloodswarm.native.sha256(data)
+}
+
+pub fn to_hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let hi = b >> 4
+        let lo = b & 0x0f
+        out.push_byte(if hi < 10 { 48 + hi } else { 87 + hi })
+        out.push_byte(if lo < 10 { 48 + lo } else { 87 + lo })
+    }
+    let v = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+pub fn hex_val(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { (c - '0').to_i32() }
+    else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_i32() }
+    else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_i32() }
+    else { -1 }
+}
+
+pub fn base32_val(c: u8) -> i32 {
+    if c >= 'a' && c <= 'z' { (c - 'a').to_i32() }
+    else if c >= 'A' && c <= 'Z' { (c - 'A').to_i32() }
+    else if c >= '2' && c <= '7' { (c - '2' + 26).to_i32() }
+    else { -1 }
+}
+
+/// True when `s` is a single safe path component: no separators, no NUL, no dot names.
+pub fn safe_component(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    if n == 0 || n > 255 { return false }
+    if s == "." || s == ".." { return false }
+    for i in 0..n {
+        let c = b[i]
+        if c == 0 || c == '/' || c == '\\' { return false }
+    }
+    true
+}
+
+/// True when a relative path is a sequence of safe components.
+pub fn safe_rel_path(p: str) -> bool {
+    let b = std.bytes.of_str(p)
+    if b.len() == 0 || b.len() > 4096 { return false }
+    let start: u64 = 0
+    for i in 0..b.len() + 1u64 {
+        if i == b.len() || b[i] == '/' {
+            if i == start { return false }
+            let comp = std.text.from_utf8_lossy(b[start..i])
+            if !safe_component(comp) { return false }
+            start = i + 1
+        }
+    }
+    true
+}
+
+priv fn bytes_to_str(b: [u8]) -> str fails { MetaError } {
+    let s = std.text.from_utf8_lossy(b)
+    let back = std.bytes.of_str(s)
+    if back.len() != b.len() { fail .BadEncoding }
+    for i in 0..b.len() {
+        if back[i] != b[i] { fail .BadEncoding }
+    }
+    s
+}
+
+priv fn ceil_div(a: u64, b: u64) -> u64 {
+    if a == 0 { 0 } else { (a - 1) / b + 1 }
+}
+
+fn arr20(b: [u8]) -> [u8; 20] {
+    let out = [0u8; 20]
+    for i in 0..20u64 { out[i] = b[i] }
+    out
+}
+
+fn arr32(b: [u8]) -> [u8; 32] {
+    let out = [0u8; 32]
+    for i in 0..32u64 { out[i] = b[i] }
+    out
+}
+
+priv fn starts_with(url: str, pre: str) -> bool {
+    let a = std.bytes.of_str(url)
+    let b = std.bytes.of_str(pre)
+    if a.len() < b.len() { return false }
+    for i in 0..b.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn after_prefix(s: str, pre: str) -> Option<str> {
+    let a = std.bytes.of_str(s)
+    let b = std.bytes.of_str(pre)
+    if a.len() < b.len() { return .None }
+    for i in 0..b.len() {
+        if a[i] != b[i] { return .None }
+    }
+    .Some(std.text.from_utf8_lossy(a[b.len()..a.len()]))
+}
+
+// ---- Merkle (BEP 52) ----
+
+/// Merkle root of equal-sized SHA-256 leaf hashes padded with zero hashes to a power of two.
+pub fn merkle_root(mut leaves: Vec<[u8; 32]>) -> [u8; 32] needs { bloodswarm.native.CryptoSys } {
+    if leaves.len() == 0 { return [0u8; 32] }
+    let padded: u64 = 1
+    while padded < leaves.len() { padded = padded * 2 }
+    if padded > 1_048_576 { return [0u8; 32] }
+    while leaves.len() < padded { leaves.push([0u8; 32]) }
+    let level = leaves.clone()
+    while level.len() > 1 {
+        let next: Vec<[u8; 32]> = []
+        let i: u64 = 0
+        while i < level.len() {
+            let buf = Vec.filled(64, 0u8)
+            for k in 0..32u64 {
+                buf[k] = level[i][k]
+                buf[32 + k] = level[i + 1][k]
+            }
+            next.push(sha256_of(buf.view_of()))
+            i += 2
+        }
+        level = next
+    }
+    level[0]
+}
+
+/// SHA-256 Merkle root of 16 KiB blocks of `data`, zero-padded to `piece_length`.
+pub fn piece_root(data: [u8], piece_length: u64) -> [u8; 32] needs { bloodswarm.native.CryptoSys } {
+    let blocks = piece_length / BLOCK_SIZE
+    if blocks == 0 || blocks > 1024 { return [0u8; 32] }
+    let leaves: Vec<[u8; 32]> = []
+    for b in 0..blocks {
+        let start = b * BLOCK_SIZE
+        let blk = Vec.filled(BLOCK_SIZE, 0u8)
+        for k in 0..BLOCK_SIZE {
+            if start + k < data.len() { blk[k] = data[start + k] }
+        }
+        leaves.push(sha256_of(blk.view_of()))
+    }
+    merkle_root(mut leaves)
+}
+
+// ---- Parsing ----
+
+priv fn parse_file_tree(d: bloodswarm.bencode.Doc, dict_idx: u64, prefix: str, depth: u64, mut out: Vec<FileEntry>) -> () fails { MetaError } {
+    if depth > 16 { fail .BadV2 }
+    let n = bloodswarm.bencode.Doc.count(d, dict_idx)
+    if n > 4096 { fail .TooManyFiles }
+    for i in 0..n {
+        let k_idx = try { bloodswarm.bencode.Doc.dict_key_at(d, dict_idx, i)? } catch { _ => fail .BadV2 }
+        let v_idx = try { bloodswarm.bencode.Doc.dict_value_at(d, dict_idx, i)? } catch { _ => fail .BadV2 }
+        let ks = bytes_to_str(bloodswarm.bencode.Doc.bytes(d, k_idx))?
+        if !safe_component(ks) { fail .BadPath }
+        let child_prefix = if prefix.len() == 0 { ks.clone() } else { "${prefix}/${ks}" }
+        match d.nodes[v_idx].kind {
+            .Dict => {}
+            _ => fail .BadV2
+        }
+        match bloodswarm.bencode.Doc.get(d, v_idx, "") {
+            .Some(leaf_idx) => {
+                if !safe_rel_path(child_prefix) { fail .BadPath }
+                let length = try { bloodswarm.bencode.Doc.get_int(d, leaf_idx, "length")? } catch { _ => fail .BadV2 }
+                if length < 0 { fail .BadLength }
+                let len = length.to_u64()
+                if len > MAX_TOTAL_LENGTH { fail .TooLarge }
+                let e = FileEntry { path: child_prefix.clone(), length: len }
+                match bloodswarm.bencode.Doc.get(d, leaf_idx, "attr") {
+                    .Some(a_idx) => {
+                        let av = bloodswarm.bencode.Doc.bytes(d, a_idx)
+                        for k in 0..av.len() { if av[k] == 'p' { e.is_pad = true } }
+                    }
+                    .None => {}
+                }
+                match bloodswarm.bencode.Doc.get(d, leaf_idx, "pieces root") {
+                    .Some(pr_idx) => {
+                        match d.nodes[pr_idx].kind { .Bytes => {}, _ => fail .BadV2 }
+                        let pr = bloodswarm.bencode.Doc.bytes(d, pr_idx)
+                        if pr.len() != 32 { fail .BadV2 }
+                        e.pieces_root = arr32(pr)
+                        e.has_root = true
+                    }
+                    .None => {}
+                }
+                if !e.is_pad && len > 0 && !e.has_root { fail .BadV2 }
+                if out.len() >= MAX_FILES { fail .TooManyFiles }
+                out.push(e)
+            }
+            .None => {
+                parse_file_tree(d, v_idx, child_prefix, depth + 1, mut out)?
+            }
+        }
+    }
+}
+
+priv fn add_tracker(mut t: Torrent, url: str) {
+    if url.len() == 0 || url.len() > 2048 { return }
+    let ok = starts_with(url, "http://") || starts_with(url, "https://") || starts_with(url, "udp://")
+    if !ok { return }
+    for i in 0..t.trackers.len() {
+        if t.trackers[i] == url { return }
+    }
+    if t.trackers.len() >= 64 { return }
+    t.trackers.push(url.clone())
+}
+
+/// Parse v1 "files" or single-file "length" into `out`, returning the total v1 length.
+priv fn parse_v1_files(d: bloodswarm.bencode.Doc, info: u64, name: str, mut out: Vec<FileEntry>) -> u64 fails { MetaError } {
+    let files_idx = bloodswarm.bencode.Doc.get(d, info, "files")
+    match files_idx {
+        .Some(fi) => {
+            match d.nodes[fi].kind {
+                .List => {}
+                _ => fail .BadFiles
+            }
+            let count = bloodswarm.bencode.Doc.count(d, fi)
+            if count == 0 || count > MAX_FILES { fail .BadFiles }
+            let total: u64 = 0
+            for n in 0..count {
+                let e_idx = try { bloodswarm.bencode.Doc.list_at(d, fi, n)? } catch { _ => fail .BadFiles }
+                match d.nodes[e_idx].kind { .Dict => {}, _ => fail .BadFiles }
+                let length = try { bloodswarm.bencode.Doc.get_int(d, e_idx, "length")? } catch { _ => fail .BadLength }
+                if length < 0 { fail .BadLength }
+                let len = length.to_u64()
+                if total + len > MAX_TOTAL_LENGTH { fail .TooLarge }
+                let p_idx = match bloodswarm.bencode.Doc.get(d, e_idx, "path") {
+                    .Some(p) => p,
+                    .None => fail .BadFiles
+                }
+                match d.nodes[p_idx].kind { .List => {}, _ => fail .BadFiles }
+                let pc = bloodswarm.bencode.Doc.count(d, p_idx)
+                if pc == 0 || pc > 64 { fail .BadPath }
+                let rel = std.bytes.Bytes.new()
+                for pi in 0..pc {
+                    let c_idx = try { bloodswarm.bencode.Doc.list_at(d, p_idx, pi)? } catch { _ => fail .BadFiles }
+                    match d.nodes[c_idx].kind { .Bytes => {}, _ => fail .BadPath }
+                    let comp = bytes_to_str(bloodswarm.bencode.Doc.bytes(d, c_idx))?
+                    if !safe_component(comp) { fail .BadPath }
+                    if pi > 0 { rel.push_byte('/') }
+                    rel.push_str(comp)
+                }
+                let relv = std.bytes.Bytes.into_vec(move rel)
+                let rels = std.text.from_utf8_lossy(relv.view_of())
+                let e = FileEntry { path: rels.clone(), length: len, offset: total }
+                match bloodswarm.bencode.Doc.get(d, e_idx, "attr") {
+                    .Some(a_idx) => {
+                        match d.nodes[a_idx].kind { .Bytes => {}, _ => {} }
+                        let av = bloodswarm.bencode.Doc.bytes(d, a_idx)
+                        for k in 0..av.len() { if av[k] == 'p' { e.is_pad = true } }
+                    }
+                    .None => {}
+                }
+                out.push(e)
+                total += len
+            }
+            total
+        }
+        .None => {
+            let length = try { bloodswarm.bencode.Doc.get_int(d, info, "length")? } catch { _ => fail .BadLength }
+            if length < 0 { fail .BadLength }
+            let len = length.to_u64()
+            if len > MAX_TOTAL_LENGTH { fail .TooLarge }
+            out.push(FileEntry { path: name.clone(), length: len, offset: 0 })
+            len
+        }
+    }
+}
+
+priv fn layer_hashes(d: bloodswarm.bencode.Doc, layers_idx: u64, key: [u8; 32], need: u64) -> Option<Vec<[u8; 32]> > fails { MetaError } {
+    let n = bloodswarm.bencode.Doc.count(d, layers_idx)
+    for i in 0..n {
+        let ki = try { bloodswarm.bencode.Doc.dict_key_at(d, layers_idx, i)? } catch { _ => fail .BadV2 }
+        let kb = bloodswarm.bencode.Doc.bytes(d, ki)
+        if kb.len() != 32 { continue }
+        let same = kb[0] == key[0] && kb[1] == key[1] && kb[2] == key[2] && kb[3] == key[3]
+            && kb[4] == key[4] && kb[5] == key[5] && kb[6] == key[6] && kb[7] == key[7]
+            && kb[8] == key[8] && kb[9] == key[9] && kb[10] == key[10] && kb[11] == key[11]
+            && kb[12] == key[12] && kb[13] == key[13] && kb[14] == key[14] && kb[15] == key[15]
+            && kb[16] == key[16] && kb[17] == key[17] && kb[18] == key[18] && kb[19] == key[19]
+            && kb[20] == key[20] && kb[21] == key[21] && kb[22] == key[22] && kb[23] == key[23]
+            && kb[24] == key[24] && kb[25] == key[25] && kb[26] == key[26] && kb[27] == key[27]
+            && kb[28] == key[28] && kb[29] == key[29] && kb[30] == key[30] && kb[31] == key[31]
+        if same {
+            let vi = try { bloodswarm.bencode.Doc.dict_value_at(d, layers_idx, i)? } catch { _ => fail .BadV2 }
+            match d.nodes[vi].kind { .Bytes => {}, _ => fail .BadV2 }
+            let vb = bloodswarm.bencode.Doc.bytes(d, vi)
+            if vb.len() != need * 32 { fail .BadV2 }
+            let out: Vec<[u8; 32]> = []
+            for p in 0..need {
+                let off = p * 32
+                out.push(arr32(vb[off..off + 32]))
+            }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+priv fn load_v2_layers(d: bloodswarm.bencode.Doc, root: u64, mut t: Torrent) fails { MetaError } {
+    let layers_idx = match bloodswarm.bencode.Doc.get(d, root, "piece layers") {
+        .Some(l) => l,
+        .None => {
+            if !t.has_v1 {
+                for fi in 0..t.files.len() {
+                    if t.files[fi].length > 0 && !t.files[fi].is_pad { fail .BadV2 }
+                }
+            }
+            for fi in 0..t.files.len() { t.v2_layers.push([]) }
+            return
+        }
+    }
+    match d.nodes[layers_idx].kind { .Dict => {}, _ => fail .BadV2 }
+    for fi in 0..t.files.len() {
+        let f = t.files[fi]
+        let layer: Vec<[u8; 32]> = []
+        if !f.is_pad && f.length > 0 && f.has_root {
+            let need = ceil_div(f.length, t.piece_length)
+            match layer_hashes(d, layers_idx, f.pieces_root, need)? {
+                .Some(v) => { for k in 0..v.len() { layer.push(v[k]) } }
+                .None => { if !t.has_v1 { fail .BadV2 } }
+            }
+        }
+        t.v2_layers.push(layer)
+    }
+}
+
+/// Parse a .torrent file from its exact bytes. Never contacts the network.
+pub fn parse(move data: Vec<u8>) -> Torrent needs { bloodswarm.native.CryptoSys } fails { MetaError } {
+    let doc = try { bloodswarm.bencode.parse(move data)? } catch { _ => fail .BadBencode }
+    let root = doc.root
+    match doc.nodes[root].kind {
+        .Dict => {}
+        _ => fail .NotDictionary
+    }
+    let info_idx = match bloodswarm.bencode.Doc.get(doc, root, "info") {
+        .Some(i) => i,
+        .None => fail .MissingInfo
+    }
+    match doc.nodes[info_idx].kind {
+        .Dict => {}
+        _ => fail .MissingInfo
+    }
+    let t = Torrent {}
+    t.source = "file"
+
+    // Name
+    let name_idx = match bloodswarm.bencode.Doc.get(doc, info_idx, "name") {
+        .Some(i) => i,
+        .None => fail .MissingName
+    }
+    match doc.nodes[name_idx].kind { .Bytes => {}, _ => fail .BadName }
+    let name = bytes_to_str(bloodswarm.bencode.Doc.bytes(doc, name_idx))?
+    if !safe_component(name) { fail .BadName }
+    t.name = name.clone()
+
+    // Piece length
+    let pl_i = try { bloodswarm.bencode.Doc.get_int(doc, info_idx, "piece length")? } catch { _ => fail .BadPieceLength }
+    if pl_i <= 0 { fail .BadPieceLength }
+    let pl = pl_i.to_u64()
+    if pl < MIN_PIECE_LENGTH || pl > MAX_PIECE_LENGTH || (pl & (pl - 1)) != 0 { fail .BadPieceLength }
+    t.piece_length = pl
+
+    // Private flag (BEP 27)
+    match bloodswarm.bencode.Doc.get(doc, info_idx, "private") {
+        .Some(pi) => {
+            if doc.nodes[pi].kind == .Int && doc.nodes[pi].int_val == 1 { t.is_private = true }
+        }
+        .None => {}
+    }
+
+    // Trackers
+    match bloodswarm.bencode.Doc.get(doc, root, "announce") {
+        .Some(ai) => {
+            if doc.nodes[ai].kind == .Bytes {
+                let a = bytes_to_str(bloodswarm.bencode.Doc.bytes(doc, ai))?
+                t.announce = a.clone()
+                add_tracker(mut t, a)
+            }
+        }
+        .None => {}
+    }
+    match bloodswarm.bencode.Doc.get(doc, root, "announce-list") {
+        .Some(al) => {
+            if doc.nodes[al].kind == .List {
+                let tiers = bloodswarm.bencode.Doc.count(doc, al)
+                if tiers <= 256 {
+                    for ti in 0..tiers {
+                        match list_opt(doc, al, ti) {
+                            .Some(tr) => {
+                                if doc.nodes[tr].kind == .List {
+                                    let n = bloodswarm.bencode.Doc.count(doc, tr)
+                                    if n <= 64 {
+                                        for ui in 0..n {
+                                            match list_opt(doc, tr, ui) {
+                                                .Some(u) => {
+                                                    if doc.nodes[u].kind == .Bytes {
+                                                        let s = bytes_to_str(bloodswarm.bencode.Doc.bytes(doc, u))?
+                                                        add_tracker(mut t, s)
+                                                    }
+                                                }
+                                                .None => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+
+    // v1 / v2 detection
+    let pieces_idx = bloodswarm.bencode.Doc.get(doc, info_idx, "pieces")
+    let meta_v2 = try { bloodswarm.bencode.Doc.get_int(doc, info_idx, "meta version")? } catch { _ => 0i64 }
+    let tree_idx = bloodswarm.bencode.Doc.get(doc, info_idx, "file tree")
+    if meta_v2 != 0 && meta_v2 != 2 { fail .Unsupported }
+    let has_v2 = meta_v2 == 2 || tree_idx != .None
+    if has_v2 && (meta_v2 != 2 || tree_idx == .None) { fail .BadV2 }
+    let has_v1 = pieces_idx != .None
+    if !has_v1 && !has_v2 { fail .MissingInfo }
+    if has_v2 {
+        t.has_v2 = true
+        t.info_hash_v2 = sha256_of(bloodswarm.bencode.Doc.raw(doc, info_idx))
+    }
+    if has_v1 {
+        let pi = match pieces_idx { .Some(p) => p, .None => fail .BadPieces }
+        match doc.nodes[pi].kind { .Bytes => {}, _ => fail .BadPieces }
+        let pb = bloodswarm.bencode.Doc.bytes(doc, pi)
+        if pb.len() % 20 != 0 { fail .BadPieces }
+        for i in 0..pb.len() { t.pieces.push(pb[i]) }
+        t.has_v1 = true
+        t.info_hash_v1 = sha1_of(bloodswarm.bencode.Doc.raw(doc, info_idx))
+    }
+
+    // v2 file tree (needed for both pure v2 and hybrid layers)
+    let ft_files: Vec<FileEntry> = []
+    if has_v2 {
+        let ti = match tree_idx { .Some(x) => x, .None => fail .BadV2 }
+        match doc.nodes[ti].kind { .Dict => {}, _ => fail .BadV2 }
+        parse_file_tree(doc, ti, "", 0, mut ft_files)?
+    }
+
+    if has_v1 {
+        let total = parse_v1_files(doc, info_idx, name, mut t.files)?
+        t.total_length = total
+        t.piece_count = t.pieces.len() / 20
+        if t.piece_count != ceil_div(total, pl) { fail .BadPieces }
+        for fi in 0..t.files.len() {
+            t.files[fi].first_piece = t.files[fi].offset / pl
+            if t.files[fi].is_pad {
+                t.files[fi].piece_count = ceil_div(t.files[fi].length, pl)
+            } else {
+                t.files[fi].piece_count = ceil_div(t.files[fi].offset + t.files[fi].length, pl) - t.files[fi].offset / pl
+            }
+        }
+        if has_v2 {
+            // Hybrid: v2 piece count must match v1 piece count.
+            let v1_count = t.piece_count
+            let v2_pieces: u64 = 0
+            for fi in 0..ft_files.len() {
+                if !ft_files[fi].is_pad { v2_pieces += ceil_div(ft_files[fi].length, pl) }
+            }
+            if v2_pieces != v1_count { fail .BadV2 }
+            // Attach each v2 file root to the matching v1 file.
+            let matched: u64 = 0
+            for fi in 0..ft_files.len() {
+                if ft_files[fi].is_pad { continue }
+                let want = ft_files[fi].path
+                let hit = find_file(t.files, want)
+                match hit {
+                    .Some(v1i) => {
+                        t.files[v1i].has_root = ft_files[fi].has_root
+                        t.files[v1i].pieces_root = ft_files[fi].pieces_root
+                        matched += 1
+                    }
+                    .None => {
+                        // Single-file hybrid: v1 path is the torrent name.
+                        let single_hit = t.files.len() == 1 && t.files[0].path == name
+                        if single_hit && matched == 0 {
+                            t.files[0].has_root = ft_files[fi].has_root
+                            t.files[0].pieces_root = ft_files[fi].pieces_root
+                            matched += 1
+                        } else {
+                            fail .BadV2
+                        }
+                    }
+                }
+            }
+            let non_pad_count: u64 = count_nonpad(ft_files)
+            if matched != non_pad_count { fail .BadV2 }
+            load_v2_layers(doc, root, mut t)?
+        }
+    } else {
+        // Pure v2 layout: only non-pad files, each starting at a fresh piece boundary.
+        let total: u64 = 0
+        let pieces: u64 = 0
+        let single = ft_files.len() == 1 && ft_files[0].path == name
+        for fi in 0..ft_files.len() {
+            let f = ft_files[fi]
+            if f.is_pad { continue }
+            let path = if single { f.path.clone() } else { "${name}/${f.path}" }
+            if !safe_rel_path(path) { fail .BadPath }
+            if total + f.length > MAX_TOTAL_LENGTH { fail .TooLarge }
+            if t.files.len() >= MAX_FILES { fail .TooManyFiles }
+            let pc = ceil_div(f.length, pl)
+            t.files.push(FileEntry {
+                path, length: f.length, offset: total, is_pad: false,
+                first_piece: pieces, piece_count: pc,
+                has_root: f.has_root, pieces_root: f.pieces_root,
+            })
+            total += f.length
+            pieces += pc
+        }
+        if t.files.len() == 0 { fail .BadFiles }
+        t.total_length = total
+        t.piece_count = pieces
+        load_v2_layers(doc, root, mut t)?
+    }
+
+    if t.files.len() == 0 { fail .BadFiles }
+    t
+}
+
+priv fn find_file(files: Vec<FileEntry>, path: str) -> Option<u64> {
+    for i in 0..files.len() {
+        if files[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+priv fn count_nonpad(files: Vec<FileEntry>) -> u64 {
+    let n: u64 = 0
+    for i in 0..files.len() {
+        if !files[i].is_pad { n += 1 }
+    }
+    n
+}
+
+// ---- Piece verification ----
+
+/// Verify a v1 piece payload against its SHA-1 hash.
+pub fn verify_piece_v1(t: Torrent, index: u64, data: [u8]) -> bool needs { bloodswarm.native.CryptoSys } {
+    if !t.has_v1 || index >= t.piece_count { return false }
+    let h = sha1_of(data)
+    let off = index * 20
+    for i in 0..20u64 {
+        if h[i] != t.pieces[off + i] { return false }
+    }
+    true
+}
+
+/// Verify a v2 piece payload of file `file_index` against its piece layer hash.
+pub fn verify_piece_v2(t: Torrent, file_index: u64, piece_in_file: u64, data: [u8]) -> bool needs { bloodswarm.native.CryptoSys } {
+    if !t.has_v2 || file_index >= t.v2_layers.len() { return false }
+    let layer = t.v2_layers[file_index]
+    if piece_in_file >= layer.len() { return false }
+    let root = piece_root(data, t.piece_length)
+    let want = layer[piece_in_file]
+    for i in 0..32u64 {
+        if root[i] != want[i] { return false }
+    }
+    true
+}
+
+/// Verify a downloaded piece by global piece index, for v1 and/or v2 content.
+pub fn verify_piece(t: Torrent, index: u64, data: [u8]) -> bool needs { bloodswarm.native.CryptoSys } {
+    if t.has_v1 {
+        if !verify_piece_v1(t, index, data) { return false }
+        if t.has_v2 {
+            let g_off = index * t.piece_length
+            for fi in 0..t.files.len() {
+                let f = t.files[fi]
+                if f.is_pad || f.length == 0 { continue }
+                if f.offset == g_off && fi < t.v2_layers.len() {
+                    let layer = t.v2_layers[fi]
+                    if layer.len() > 0 {
+                        let local = index - f.first_piece
+                        if local < layer.len() && !verify_piece_v2(t, fi, local, data) { return false }
+                    }
+                    break
+                }
+            }
+        }
+        return true
+    }
+    if !t.has_v2 { return false }
+    for fi in 0..t.files.len() {
+        let f = t.files[fi]
+        if index >= f.first_piece && index < f.first_piece + f.piece_count {
+            return verify_piece_v2(t, fi, index - f.first_piece, data)
+        }
+    }
+    false
+}
+
+// ---- Magnet links ----
+
+priv fn pct_decode(s: str) -> Vec<u8> fails { MetaError } {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' {
+            if i + 2 >= b.len() { fail .BadMagnet }
+            let hi = hex_val(b[i + 1])
+            let lo = hex_val(b[i + 2])
+            if hi < 0 || lo < 0 { fail .BadMagnet }
+            out.push(((hi << 4) | lo).to_u8())
+            i += 3
+        } else if b[i] == '+' {
+            out.push(' ')
+            i += 1
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn hex_bytes(s: str) -> Vec<u8> fails { MetaError } {
+    let b = std.bytes.of_str(s)
+    if b.len() % 2 != 0 { fail .BadMagnet }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let hi = hex_val(b[i])
+        let lo = hex_val(b[i + 1])
+        if hi < 0 || lo < 0 { fail .BadMagnet }
+        out.push(((hi << 4) | lo).to_u8())
+        i += 2
+    }
+    out
+}
+
+priv fn base32_bytes(s: str) -> Vec<u8> fails { MetaError } {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let acc: u64 = 0
+    let bits: u64 = 0
+    for i in 0..b.len() {
+        let v = base32_val(b[i])
+        if v < 0 { fail .BadMagnet }
+        acc = (acc << 5) | v.to_u64()
+        bits += 5
+        if bits >= 8 {
+            bits -= 8
+            out.push(((acc >> bits) & 0xff).to_u8())
+        }
+    }
+    out
+}
+
+priv fn list_opt(d: bloodswarm.bencode.Doc, idx: u64, i: u64) -> Option<u64> {
+    let r = try { bloodswarm.bencode.Doc.list_at(d, idx, i)? } catch { _ => 0xFFFF_FFFF_FFFF_FFFF }
+    if r == 0xFFFF_FFFF_FFFF_FFFF { return .None }
+    .Some(r)
+}
+
+priv fn find_eq(b: [u8]) -> Option<u64> {
+    for i in 0..b.len() {
+        if b[i] == '=' { return .Some(i) }
+    }
+    .None
+}
+
+/// Parse a magnet URI into v1/v2 info-hash identifiers, display name and tracker list.
+pub fn parse_magnet(uri: str) -> Magnet fails { MetaError } {
+    if !starts_with(uri, "magnet:?") { fail .BadMagnet }
+    if uri.len() > 8192 { fail .BadMagnet }
+    let m = Magnet { raw: uri.clone() }
+    let b = std.bytes.of_str(uri)
+    let start: u64 = 8
+    for i in 0..b.len() + 1u64 {
+        if i == b.len() || b[i] == '&' {
+            if i > start {
+                let part = std.text.from_utf8_lossy(b[start..i])
+                let pb = std.bytes.of_str(part)
+                match find_eq(pb.view_of()) {
+                    .Some(e) => {
+                        let key = std.text.from_utf8_lossy(pb[0..e])
+                        let val = std.text.from_utf8_lossy(pb[e + 1..pb.len()])
+                        if key == "xt" {
+                            match after_prefix(val, "urn:btih:") {
+                                .Some(rest) => {
+                                    let rb = std.bytes.of_str(rest)
+                                    if rb.len() == 40 {
+                                        let hx = hex_bytes(rest)?
+                                        if hx.len() != 20 { fail .BadMagnet }
+                                        m.has_v1 = true
+                                        m.info_hash_v1 = arr20(hx.view_of())
+                                    } else if rb.len() == 32 {
+                                        let bs = base32_bytes(rest)?
+                                        if bs.len() != 20 { fail .BadMagnet }
+                                        m.has_v1 = true
+                                        m.info_hash_v1 = arr20(bs.view_of())
+                                    } else {
+                                        fail .BadMagnet
+                                    }
+                                }
+                                .None => {}
+                            }
+                            match after_prefix(val, "urn:btmh:1220") {
+                                .Some(rest) => {
+                                    if rest.len() != 64 { fail .BadMagnet }
+                                    let hx = hex_bytes(rest)?
+                                    if hx.len() != 32 { fail .BadMagnet }
+                                    m.has_v2 = true
+                                    m.info_hash_v2 = arr32(hx.view_of())
+                                }
+                                .None => {}
+                            }
+                        } else if key == "dn" {
+                            let dec = pct_decode(val)?
+                            let s = bytes_to_str(dec.view_of())?
+                            if safe_component(s) { m.name = s.clone() }
+                        } else if key == "tr" {
+                            let dec = pct_decode(val)?
+                            let u = bytes_to_str(dec.view_of())?
+                            let ok = starts_with(u, "http://") || starts_with(u, "https://") || starts_with(u, "udp://")
+                            if ok && m.trackers.len() < 64 {
+                                let dup = false
+                                for k in 0..m.trackers.len() { if m.trackers[k] == u { dup = true } }
+                                if !dup { m.trackers.push(u.clone()) }
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            start = i + 1
+        }
+    }
+    if !m.has_v1 && !m.has_v2 { fail .BadMagnet }
+    m
+}
+
+// ---- Torrent creation ----
+
+/// Build a .torrent (v1, or hybrid v1+v2 for a single file). Never publishes or seeds anything.
+pub fn build_torrent(name: str, piece_length: u64, files: Vec<BuildFile>, hybrid: bool) -> Vec<u8> needs { bloodswarm.native.CryptoSys } fails { MetaError, bloodswarm.bencode.Error } {
+    if !safe_component(name) { fail .BadName }
+    if files.len() == 0 || files.len() > MAX_FILES { fail .BadFiles }
+    if piece_length < MIN_PIECE_LENGTH || piece_length > MAX_PIECE_LENGTH || (piece_length & (piece_length - 1)) != 0 { fail .BadPieceLength }
+    if hybrid && files.len() != 1 { fail .Unsupported }
+    let single = files.len() == 1 && files[0].name == name
+    for i in 0..files.len() {
+        if !safe_rel_path(files[i].name) { fail .BadPath }
+        if files[i].data.len() > MAX_TOTAL_LENGTH { fail .TooLarge }
+    }
+    let total: u64 = 0
+    for i in 0..files.len() { total += files[i].data.len() }
+
+    // v1 piece hashes over the concatenated stream.
+    let piece_hashes: Vec<u8> = []
+    if single {
+        let data = files[0].data
+        let dlen = data.len()
+        let off: u64 = 0
+        while off < dlen {
+            let end = if off + piece_length < dlen { off + piece_length } else { dlen }
+            let h = sha1_of(data[off..end])
+            for k in 0..20u64 { piece_hashes.push(h[k]) }
+            off = end
+        }
+    } else {
+        let off: u64 = 0
+        while off < total {
+            let end = if off + piece_length < total { off + piece_length } else { total }
+            let buf = Vec.filled(end - off, 0u8)
+            let copied: u64 = 0
+            let walk: u64 = 0
+            for fi in 0..files.len() {
+                let fd = files[fi].data
+                let flen = fd.len()
+                let f_start = walk
+                let f_end = walk + flen
+                let lo = if off > f_start { off } else { f_start }
+                let hi = if end < f_end { end } else { f_end }
+                if lo < hi {
+                    let db = lo - f_start
+                    let n = hi - lo
+                    for k in 0..n { buf[copied + k] = fd[db + k] }
+                    copied += n
+                }
+                walk = f_end
+            }
+            let h = sha1_of(buf[0..copied])
+            for k in 0..20u64 { piece_hashes.push(h[k]) }
+            off = end
+        }
+    }
+
+    // v2 layer hashes for a single-file hybrid torrent.
+    let v2_layer: Vec<[u8; 32]> = []
+    let single_data = files[0].data
+    if hybrid {
+        let dlen = single_data.len()
+        let off: u64 = 0
+        while off < dlen {
+            let end = if off + piece_length < dlen { off + piece_length } else { dlen }
+            v2_layer.push(piece_root(single_data[off..end], piece_length))
+            off = end
+        }
+    }
+    let layer_for_root = v2_layer.clone()
+    let root_hash = merkle_root(mut layer_for_root)
+
+    // Info dictionary: keys strictly in canonical byte order.
+    let info = bloodswarm.bencode.DictBuilder.new()
+    if hybrid {
+        let leaf = bloodswarm.bencode.DictBuilder.new()
+        leaf.int("length", single_data.len().to_i64())?
+        leaf.bytes("pieces root", root_hash[0..32])?
+        let leaf_enc = leaf.finish()
+        let inner = bloodswarm.bencode.DictBuilder.new()
+        inner.raw("", leaf_enc.view_of())?
+        let inner_enc = inner.finish()
+        let ft = bloodswarm.bencode.DictBuilder.new()
+        ft.raw(name, inner_enc.view_of())?
+        let ft_enc = ft.finish()
+        info.raw("file tree", ft_enc.view_of())?
+    }
+    if single {
+        info.int("length", files[0].data.len().to_i64())?
+    } else {
+        let flist: Vec<Vec<u8>> = []
+        for fi in 0..files.len() {
+            let fd = files[fi].data
+            let entry = bloodswarm.bencode.DictBuilder.new()
+            entry.int("length", fd.len().to_i64())?
+            let comps: Vec<Vec<u8>> = []
+            let nb = std.bytes.of_str(files[fi].name)
+            let st: u64 = 0
+            for i in 0..nb.len() + 1u64 {
+                if i == nb.len() || nb[i] == '/' {
+                    let c = std.text.from_utf8_lossy(nb[st..i])
+                    let cb = std.bytes.Bytes.new()
+                    bloodswarm.bencode.encode_str(mut cb, c)
+                    comps.push(std.bytes.Bytes.into_vec(move cb))
+                    st = i + 1
+                }
+            }
+            entry.raw("path", bloodswarm.bencode.encode_list(comps).view_of())?
+            flist.push(entry.finish())
+        }
+        info.raw("files", bloodswarm.bencode.encode_list(flist).view_of())?
+    }
+    if hybrid { info.int("meta version", 2)? }
+    info.bytes("name", std.bytes.of_str(name).view_of())?
+    info.int("piece length", piece_length.to_i64())?
+    info.bytes("pieces", piece_hashes.view_of())?
+    let info_bytes = info.finish()
+
+    let root = bloodswarm.bencode.DictBuilder.new()
+    root.bytes("created by", std.bytes.of_str("BloodSwarm 0.1.0").view_of())?
+    root.raw("info", info_bytes.view_of())?
+    if hybrid {
+        let layer_bytes = std.bytes.Bytes.new()
+        for p in 0..v2_layer.len() { layer_bytes.push_bytes(v2_layer[p][0..32]) }
+        let lb = std.bytes.Bytes.into_vec(move layer_bytes)
+        let lv = std.bytes.Bytes.new()
+        bloodswarm.bencode.encode_bytes(mut lv, lb.view_of())
+        let lv_vec = std.bytes.Bytes.into_vec(move lv)
+        let layers = bloodswarm.bencode.DictBuilder.new()
+        layers.raw_key_bytes(root_hash[0..32], lv_vec.view_of())?
+        let layers_enc = layers.finish()
+        root.raw("piece layers", layers_enc.view_of())?
+    }
+    root.finish()
+}

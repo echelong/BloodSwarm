@@ -1,0 +1,113 @@
+namespace bloodswarm.native;
+
+priv fn to_hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let hi = b >> 4
+        let lo = b & 0x0f
+        out.push_byte(if hi < 10 { 48 + hi } else { 87 + hi })
+        out.push_byte(if lo < 10 { 48 + lo } else { 87 + lo })
+    }
+    let v = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+test "sha1 and sha256 match known vectors" {
+    let a = std.bytes.of_str("abc")
+    let empty = std.bytes.of_str("")
+    provide { CryptoSys } {
+        assert to_hex(sha1(a.view_of())) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+        assert to_hex(sha1(empty.view_of())) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+        assert to_hex(sha256(a.view_of())) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert to_hex(sha256(empty.view_of())) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+}
+
+test "cspRNG produces distinct bytes" {
+    provide { NetSys } {
+        let a = [0u8; 32]
+        let b = [0u8; 32]
+        fill_random(mut a[0..32])?
+        fill_random(mut b[0..32])?
+        assert a != b
+        let x = random_u64()?
+        let y = random_u64()?
+        assert x != y
+    }
+}
+
+test "interface list includes lo with IPv4" {
+    provide { NetSys, std.Unsafe } {
+        let list = list_interfaces()
+        let found_lo = false
+        let lo_v4 = false
+        for i in 0..list.len() {
+            if list[i].name == "lo" {
+                found_lo = true
+                if list[i].v4_count == 1 && list[i].v4_0[0] == 127 && list[i].v4_0[3] == 1 {
+                    lo_v4 = true
+                }
+            }
+        }
+        assert found_lo
+        assert lo_v4
+        assert interface_index("lo") > 0
+        assert interface_index("no-such-if0") == 0
+    }
+}
+
+test "tcp loopback bind connect accept and echo" {
+    provide { NetSys } {
+        let l = tcp_socket()?
+        set_reuseaddr(l)
+        bind_addr(l, sockaddr_v4([127, 0, 0, 1], 0))?
+        listen_fd(l, 4)?
+        let (fam, port, ip, scope) = local_addr(l)?
+        assert fam == 2u16
+        assert port > 0
+        assert ip[0] == 127 && ip[3] == 1
+        assert scope == 0
+        let c = tcp_socket()?
+        connect_addr(c, sockaddr_v4([127, 0, 0, 1], port))?
+        let s = accept_fd(l)?
+        set_nodelay(c)
+        set_nodelay(s)
+        let msg = std.bytes.of_str("bloodswarm-ping")
+        send_all(c, msg.view_of())?
+        let buf = [0u8; 15]
+        recv_exact(s, mut buf[0..15])?
+        assert std.text.from_utf8_lossy(buf[0..15]) == "bloodswarm-ping"
+        close_fd(s)
+        close_fd(c)
+        close_fd(l)
+    }
+}
+
+test "socket pair transfers bytes" {
+    provide { NetSys } {
+        let (a, b) = socket_pair()?
+        let msg = std.bytes.of_str("pair-data")
+        let w = write_fd(a, msg.view_of())
+        assert w == 9
+        let buf = [0u8; 9]
+        let r = read_fd(b, mut buf[0..9])
+        assert r == 9
+        assert std.text.from_utf8_lossy(buf[0..9]) == "pair-data"
+        close_fd(a)
+        close_fd(b)
+    }
+}
+
+test "tcp connect to closed port fails cleanly" {
+    provide { NetSys } {
+        let l = tcp_socket()?
+        bind_addr(l, sockaddr_v4([127, 0, 0, 1], 0))?
+        let (_f, port, _i, _s) = local_addr(l)?
+        close_fd(l)
+        let c = tcp_socket()?
+        let failed = try { connect_addr(c, sockaddr_v4([127, 0, 0, 1], port))?; false } catch { _ => true }
+        close_fd(c)
+        assert failed
+    }
+}

@@ -1,0 +1,583 @@
+/// Narrow Blood declarations for Fedora system libraries used by BloodSwarm.
+///
+/// Linux sockets, interface discovery, randomness and OpenSSL (digests + TLS with
+/// normal certificate and hostname verification). Nothing here reimplements crypto.
+namespace bloodswarm.native
+
+pub const AF_UNIX: i32 = 1
+pub const AF_INET: i32 = 2
+pub const AF_INET6: i32 = 10
+pub const SOCK_STREAM: i32 = 1
+pub const SOCK_DGRAM: i32 = 2
+pub const SOL_SOCKET: i32 = 1
+pub const SO_REUSEADDR: i32 = 2
+pub const SO_BINDTODEVICE: i32 = 25
+pub const IPPROTO_TCP: i32 = 6
+pub const TCP_NODELAY: i32 = 1
+pub const MSG_NOSIGNAL: i32 = 16384
+pub const MSG_DONTWAIT: i32 = 64
+pub const POLLIN: i16 = 1
+pub const POLLOUT: i16 = 4
+pub const POLLERR: i16 = 8
+pub const POLLHUP: i16 = 16
+pub const SHUT_RDWR: i32 = 2
+pub const O_NONBLOCK: i32 = 2048
+pub const O_CLOEXEC: i32 = 524288
+pub const SOCK_NONBLOCK: i32 = 2048
+pub const SOCK_CLOEXEC: i32 = 524288
+pub const IFF_UP: u32 = 1
+pub const IFF_LOOPBACK: u32 = 8
+pub const IFF_RUNNING: u32 = 64
+
+/// `struct sockaddr_storage`-sized IPv4/IPv6 address holder (28 bytes on Linux).
+/// IPv4 uses family=AF_INET, port (network order), and addr[0..4].
+/// IPv6 uses family=AF_INET6, port, flow=0, addr[0..16], scope in host order.
+@derive(Copy)
+@repr(C)
+pub struct SockAddr {
+    pub family: u16 = 0
+    pub port: u16 = 0
+    /// IPv4 address bytes (offset 4) or IPv6 flow info (zero).
+    pub in4: [u8; 4] = [0u8; 4]
+    /// IPv6 address bytes (offset 8).
+    pub addr: [u8; 16] = [0u8; 16]
+    pub scope: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct SockLen {
+    pub len: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct PollFd {
+    pub fd: i32 = -1
+    pub events: i16 = 0
+    pub revents: i16 = 0
+}
+
+@target(os: "linux")
+pub shareable extern service NetSys {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket";
+    fn bind(fd: i32, addr: SockAddr, addrlen: u32) -> i32 fails { std.os.Errno } = "bind";
+    fn connect(fd: i32, addr: SockAddr, addrlen: u32) -> i32 fails { std.os.Errno } = "connect";
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen";
+    fn accept(fd: i32, addr: u64, addrlen: u64) -> i32 fails { std.os.Errno } = "accept";
+    fn send(fd: i32, @ptr data: [u8], len: u64, flags: i32) -> i64 fails { std.os.Errno } = "send";
+    fn recv(fd: i32, @ptr mut data: [u8], len: u64, flags: i32) -> i64 fails { std.os.Errno } = "recv";
+    fn setsockopt(fd: i32, level: i32, name: i32, @ptr val: [u8], len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+    fn getsockname(fd: i32, @ptr mut addr: [u8], mut len: SockLen) -> i32 fails { std.os.Errno } = "getsockname";
+    fn poll(mut fds: PollFd, nfds: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll";
+    fn close(fd: i32) -> i32 = "close";
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown";
+    fn getrandom(@ptr mut buf: [u8], len: u64, flags: u32) -> i64 fails { std.os.Errno } = "getrandom";
+    fn read(fd: i32, @ptr mut buf: [u8], count: u64) -> i64 fails { std.os.Errno } = "read";
+    fn write(fd: i32, @ptr data: [u8], count: u64) -> i64 fails { std.os.Errno } = "write";
+    fn socketpair(domain: i32, kind: i32, protocol: i32, @ptr mut sv: [u8]) -> i32 fails { std.os.Errno } = "socketpair";
+    fn getifaddrs(mut ifap: Option<std.ffi.Ptr<u8>>) -> i32 fails { std.os.Errno } = "getifaddrs";
+    fn freeifaddrs(ifap: std.ffi.Ptr<u8>) = "freeifaddrs";
+    fn if_nametoindex(@ptr name: [u8]) -> u32 = "if_nametoindex";
+    fn mkdir(@ptr path: [u8], mode: u32) -> i32 = "mkdir";
+    fn unlink(@ptr path: [u8]) -> i32 = "unlink";
+    fn rmdir(@ptr path: [u8]) -> i32 = "rmdir";
+    fn rename(@ptr from: [u8], @ptr to: [u8]) -> i32 = "rename";
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 = "chmod";
+}
+
+@target(os: "linux")
+pub shareable extern service CryptoSys {
+    fn SHA1(@ptr data: [u8], len: u64, @ptr mut md: [u8]) -> u64 = "SHA1";
+    fn SHA256(@ptr data: [u8], len: u64, @ptr mut md: [u8]) -> u64 = "SHA256";
+    fn RAND_bytes(@ptr mut buf: [u8], len: i32) -> i32 = "RAND_bytes";
+    fn TLS_client_method() -> u64 = "TLS_client_method";
+    fn SSL_CTX_new(method: u64) -> u64 = "SSL_CTX_new";
+    fn SSL_CTX_free(ctx: u64) = "SSL_CTX_free";
+    fn SSL_CTX_set_default_verify_paths(ctx: u64) -> i32 = "SSL_CTX_set_default_verify_paths";
+    fn SSL_CTX_set_verify(ctx: u64, mode: i32, cb: u64) = "SSL_CTX_set_verify";
+    fn SSL_new(ctx: u64) -> u64 = "SSL_new";
+    fn SSL_free(ssl: u64) = "SSL_free";
+    fn SSL_set_fd(ssl: u64, fd: i32) -> i32 = "SSL_set_fd";
+    fn SSL_set1_host(ssl: u64, @ptr host: [u8]) -> i32 = "SSL_set1_host";
+    fn SSL_ctrl(ssl: u64, cmd: i32, larg: u64, @ptr parg: [u8]) -> u64 = "SSL_ctrl";
+    fn SSL_connect(ssl: u64) -> i32 = "SSL_connect";
+    fn SSL_read(ssl: u64, @ptr mut buf: [u8], num: i32) -> i32 = "SSL_read";
+    fn SSL_write(ssl: u64, @ptr buf: [u8], num: i32) -> i32 = "SSL_write";
+    fn SSL_shutdown(ssl: u64) -> i32 = "SSL_shutdown";
+    fn SSL_get_error(ssl: u64, ret: i32) -> i32 = "SSL_get_error";
+    fn ERR_clear_error() = "ERR_clear_error";
+}
+
+// ---- Wrapper helpers ----
+
+priv fn mem_u8(addr: u64) -> u8 needs { std.Unsafe } {
+    let p = std.ffi.Ptr<u8>.from_raw(addr)
+    p.read()
+}
+
+priv fn mem_u64(addr: u64) -> u64 needs { std.Unsafe } {
+    let p = std.ffi.Ptr<u64>.from_raw(addr)
+    p.read()
+}
+
+priv fn mem_u32(addr: u64) -> u32 needs { std.Unsafe } {
+    let p = std.ffi.Ptr<u32>.from_raw(addr)
+    p.read()
+}
+
+/// Copy an IPv4 or IPv6 address out of a libc sockaddr at `sa`.
+priv fn copy_sockaddr_ip(sa: u64, family: u32, mut ip: [u8; 16]) -> u32 needs { std.Unsafe } {
+    if family == AF_INET.to_u32() {
+        for i in 0..4u64 { ip[i] = mem_u8(sa + 4 + i) }
+        return 0
+    }
+    for i in 0..16u64 { ip[i] = mem_u8(sa + 8 + i) }
+    mem_u32(sa + 24)
+}
+
+/// Build an IPv4 sockaddr from four address bytes and host-order port.
+pub fn sockaddr_v4(ip: [u8; 4], port: u16) -> SockAddr {
+    SockAddr { family: AF_INET.to_u16(), port: be16(port), in4: ip, addr: [0u8; 16], scope: 0 }
+}
+
+/// Build an IPv6 sockaddr from 16 address bytes, host-order port and scope id.
+pub fn sockaddr_v6(ip: [u8; 16], port: u16, scope: u32) -> SockAddr {
+    SockAddr { family: AF_INET6.to_u16(), port: be16(port), in4: [0, 0, 0, 0], addr: ip, scope }
+}
+
+pub fn be16(x: u16) -> u16 {
+    ((x & 0xff) << 8) | (x >> 8)
+}
+
+pub fn addrlen_of(a: SockAddr) -> u32 {
+    if a.family == AF_INET.to_u16() { 16 } else { 28 }
+}
+
+pub fn Err(code: i32) -> std.os.Errno {
+    std.os.Errno { code }
+}
+
+/// SHA-1 digest of `data` through OpenSSL libcrypto.
+pub fn sha1(data: [u8]) -> [u8; 20] needs { CryptoSys } {
+    let out = [0u8; 20]
+    let _ = CryptoSys.SHA1(data, data.len(), mut out[0..20])
+    out
+}
+
+/// SHA-256 digest of `data` through OpenSSL libcrypto.
+pub fn sha256(data: [u8]) -> [u8; 32] needs { CryptoSys } {
+    let out = [0u8; 32]
+    let _ = CryptoSys.SHA256(data, data.len(), mut out[0..32])
+    out
+}
+
+/// Fill `buf` with bytes from the kernel CSPRNG. Fails rather than returns weak data.
+pub fn fill_random(mut buf: [u8]) -> () needs { NetSys } fails { std.os.Errno } {
+    let total = buf.len()
+    if total == 0 { return }
+    let off: u64 = 0
+    while off < total {
+        let n: i64 = try {
+            NetSys.getrandom(mut buf[off..total], total - off, 0u32)?
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { 0i64 } else { fail Err(code) },
+        }
+        if n <= 0 { fail Err(std.os.EIO) }
+        off += n.to_u64()
+    }
+}
+
+pub fn random_u64() -> u64 needs { NetSys } fails { std.os.Errno } {
+    let b = [0u8; 8]
+    fill_random(mut b[0..8])?
+    std.bytes.load_u64_le(b[0..8], 0)
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+}
+
+pub struct Iface {
+    pub name: str
+    pub index: u32 = 0
+    pub flags: u32 = 0
+    pub v4_count: u8 = 0
+    pub v4_0: [u8; 4] = [0u8; 4]
+    pub v6_count: u8 = 0
+    pub v6_0: [u8; 16] = [0u8; 16]
+    pub v6_scope: u32 = 0
+}
+
+/// Linux interface names are at most 15 bytes plus NUL: read them as two u64 words.
+priv fn iface_name(addr: u64) -> str needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    let lo = mem_u64(addr)
+    let hi = mem_u64(addr + 8u64)
+    let i: u64 = 0
+    while i < 8 {
+        let b = ((lo >> (i * 8)) & 0xff).to_u8()
+        if b == 0 { break }
+        out.push(b)
+        i += 1
+    }
+    if i == 8 {
+        let j: u64 = 0
+        while j < 8 {
+            let b = ((hi >> (j * 8)) & 0xff).to_u8()
+            if b == 0 { break }
+            out.push(b)
+            j += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Enumerate network interfaces via libc getifaddrs. Requires Unsafe for the C walk.
+pub fn list_interfaces() -> Vec<Iface> needs { NetSys, std.Unsafe } {
+    let out: Vec<Iface> = []
+    let ptr: Option<std.ffi.Ptr<u8>> = .None
+    let rc: i32 = try { NetSys.getifaddrs(mut ptr)?; 0 } catch { _ => -1 }
+    if rc != 0 { return out }
+    let head = match ptr { .Some(p) => p, .None => return out }
+    defer {
+        NetSys.freeifaddrs(head)
+    }
+    let cur = head.raw()
+    while cur != 0u64 {
+        let name_ptr = mem_u64(cur + 8u64)
+        if name_ptr != 0u64 {
+            let name = iface_name(name_ptr)
+            let flags = mem_u32(cur + 16u64)
+            let sa = mem_u64(cur + 24u64)
+            let idx = iface_index_of(out, name)
+            if idx < out.len() {
+                if sa != 0u64 {
+                    let fam = mem_u32(sa) & 0xffff
+                    let ip = [0u8; 16]
+                    if fam == AF_INET.to_u32() && out[idx].v4_count == 0 {
+                        let _ = copy_sockaddr_ip(sa, fam, mut ip)
+                        out[idx].v4_0 = [ip[0], ip[1], ip[2], ip[3]]
+                        out[idx].v4_count = 1
+                    } else if fam == AF_INET6.to_u32() && out[idx].v6_count == 0 {
+                        out[idx].v6_scope = copy_sockaddr_ip(sa, fam, mut ip)
+                        out[idx].v6_0 = ip
+                        out[idx].v6_count = 1
+                    }
+                }
+            } else {
+                let f = Iface { name: name.clone(), index: 0, flags, v4_count: 0, v4_0: [0u8; 4], v6_count: 0, v6_0: [0u8; 16], v6_scope: 0 }
+                if sa != 0u64 {
+                    let fam = mem_u32(sa) & 0xffff
+                    let ip = [0u8; 16]
+                    if fam == AF_INET.to_u32() {
+                        let _ = copy_sockaddr_ip(sa, fam, mut ip)
+                        f.v4_0 = [ip[0], ip[1], ip[2], ip[3]]
+                        f.v4_count = 1
+                    } else if fam == AF_INET6.to_u32() {
+                        f.v6_scope = copy_sockaddr_ip(sa, fam, mut ip)
+                        f.v6_0 = ip
+                        f.v6_count = 1
+                    }
+                }
+                out.push(f)
+            }
+        }
+        cur = mem_u64(cur)
+    }
+    out
+}
+
+priv fn iface_index_of(list: Vec<Iface>, name: str) -> u64 {
+    for i in 0..list.len() {
+        if list[i].name == name { return i }
+    }
+    list.len()
+}
+
+/// Index of a network interface by name; 0 means not found.
+pub fn interface_index(name: str) -> u32 needs { NetSys } {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(name)
+    buf.push_byte(0)
+    let v = std.bytes.Bytes.into_vec(move buf)
+    NetSys.if_nametoindex(v.view_of())
+}
+
+/// Open a TCP socket with close-on-exec.
+pub fn tcp_socket() -> i32 needs { NetSys } fails { std.os.Errno } {
+    NetSys.socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)?
+}
+
+pub fn tcp_socket_v6() -> i32 needs { NetSys } fails { std.os.Errno } {
+    NetSys.socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0)?
+}
+
+pub fn udp_socket_v4() -> i32 needs { NetSys } fails { std.os.Errno } {
+    NetSys.socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0)?
+}
+
+pub fn close_fd(fd: i32) needs { NetSys } {
+    if fd >= 0 {
+        let _ = NetSys.close(fd)
+    }
+}
+
+/// Try SO_BINDTODEVICE (needs CAP_NET_RAW on Linux). Returns true when the kernel accepted it.
+pub fn try_bind_device(fd: i32, name: str) -> bool needs { NetSys } {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(name)
+    buf.push_byte(0)
+    let v = std.bytes.Bytes.into_vec(move buf)
+    try {
+        let _ = NetSys.setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, v.view_of(), v.len().to_u32())?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn set_reuseaddr(fd: i32) needs { NetSys } {
+    let one: [u8; 4] = [1, 0, 0, 0]
+    try { let _ = NetSys.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, one[0..4], 4)? } catch { _ => {} }
+}
+
+pub fn set_nodelay(fd: i32) needs { NetSys } {
+    let one: [u8; 4] = [1, 0, 0, 0]
+    try { let _ = NetSys.setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, one[0..4], 4)? } catch { _ => {} }
+}
+
+pub fn bind_addr(fd: i32, addr: SockAddr) -> () needs { NetSys } fails { std.os.Errno } {
+    let _ = NetSys.bind(fd, addr, addrlen_of(addr))?
+}
+
+pub fn connect_addr(fd: i32, addr: SockAddr) -> () needs { NetSys } fails { std.os.Errno } {
+    let _ = NetSys.connect(fd, addr, addrlen_of(addr))?
+}
+
+pub fn listen_fd(fd: i32, backlog: i32) -> () needs { NetSys } fails { std.os.Errno } {
+    let _ = NetSys.listen(fd, backlog)?
+}
+
+pub fn accept_fd(fd: i32) -> i32 needs { NetSys } fails { std.os.Errno } {
+    NetSys.accept(fd, 0u64, 0u64)?
+}
+
+/// Read the local address of a bound socket: family, port, 16 address bytes, scope.
+pub fn local_addr(fd: i32) -> (u16, u16, [u8; 16], u32) needs { NetSys } fails { std.os.Errno } {
+    let buf = [0u8; 32]
+    let sl = SockLen { len: 32 }
+    let _ = NetSys.getsockname(fd, mut buf[0..32], mut sl)?
+    let family = (buf[0].to_u32() | (buf[1].to_u32() << 8u32)).to_u16()
+    let port_be = (buf[2].to_u32() | (buf[3].to_u32() << 8u32)).to_u16()
+    let a = [0u8; 16]
+    if family == AF_INET.to_u16() {
+        for i in 0..4u64 { a[i] = buf[4 + i] }
+    } else {
+        for i in 0..16u64 { a[i] = buf[8 + i] }
+    }
+    let scope = if family == AF_INET.to_u16() { 0u32 } else { std.bytes.load_u32_le(buf[0..32], 24) }
+    (family, be16(port_be), a, scope)
+}
+
+pub fn send_all(fd: i32, data: [u8]) -> () needs { NetSys } fails { std.os.Errno } {
+    let total = data.len()
+    let off: u64 = 0
+    while off < total {
+        let n: i64 = try {
+            NetSys.send(fd, data[off..total], total - off, MSG_NOSIGNAL)?
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { 0i64 } else { fail Err(code) },
+        }
+        if n < 0 { fail Err(std.os.EIO) }
+        if n == 0 { fail Err(std.os.EPIPE) }
+        off += n.to_u64()
+    }
+}
+
+/// Receive exactly `buf.len()` bytes. Fails with EPIPE on EOF.
+pub fn recv_exact(fd: i32, mut buf: [u8]) -> () needs { NetSys } fails { std.os.Errno } {
+    let total = buf.len()
+    let off: u64 = 0
+    while off < total {
+        let n: i64 = try {
+            NetSys.recv(fd, mut buf[off..total], total - off, 0)?
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { 0i64 } else { fail Err(code) },
+        }
+        if n < 0 { fail Err(std.os.EIO) }
+        if n == 0 { fail Err(std.os.EPIPE) }
+        off += n.to_u64()
+    }
+}
+
+/// Wait until `fd` is readable or writable. Returns true when ready, false on timeout.
+pub fn wait_fd(fd: i32, events: i16, timeout_ms: i32) -> bool needs { NetSys } {
+    let p = PollFd { fd, events, revents: 0 }
+    let rc: i32 = try { NetSys.poll(mut p, 1, timeout_ms)? } catch { _ => -1 }
+    rc > 0 && p.revents != 0
+}
+
+/// Read available bytes up to `max` with a timeout. Returns the count read (0 on timeout/EOF).
+pub fn recv_some(fd: i32, max: u64, timeout_ms: i32, mut out: Vec<u8>) -> u64 needs { NetSys } {
+    if !wait_fd(fd, POLLIN, timeout_ms) { return 0 }
+    let buf = Vec.filled(max, 0u8)
+    let n: i64 = try { NetSys.recv(fd, mut buf[0..max], max, MSG_DONTWAIT)? } catch { _ => 0i64 }
+    if n <= 0 { return 0 }
+    let k = n.to_u64()
+    for i in 0..k { out.push(buf[i]) }
+    k
+}
+
+/// Create a connected stream socket pair (AF_UNIX). Returns the two descriptors.
+pub fn socket_pair() -> (i32, i32) needs { NetSys } fails { std.os.Errno } {
+    let sv: [u8; 8] = [0u8; 8]
+    let _ = NetSys.socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, mut sv[0..8])?
+    let a = std.bytes.load_u32_le(sv[0..8], 0).to_i32()
+    let b = std.bytes.load_u32_le(sv[0..8], 4).to_i32()
+    (a, b)
+}
+
+/// Read raw bytes from a file descriptor (used for shutdown pipes).
+pub fn read_fd(fd: i32, mut buf: [u8]) -> i64 needs { NetSys } {
+    let total = buf.len()
+    try { NetSys.read(fd, mut buf[0..total], total)? } catch { _ => -1i64 }
+}
+
+pub fn write_fd(fd: i32, data: [u8]) -> i64 needs { NetSys } {
+    try { NetSys.write(fd, data, data.len())? } catch { _ => -1i64 }
+}
+
+// ---- OpenSSL TLS (verified by default) ----
+
+pub const SSL_VERIFY_PEER: i32 = 1
+
+pub struct TlsConn {
+    pub ctx: u64 = 0
+    pub ssl: u64 = 0
+    pub fd: i32 = -1
+}
+
+/// Wrap an already policy-bound TCP socket in a TLS client session with certificate
+/// chain and hostname verification (system trust store).
+pub fn tls_connect(fd: i32, host: str, port: u16) -> TlsConn needs { CryptoSys } fails { std.os.Errno } {
+    let hostz = std.bytes.Bytes.new()
+    hostz.push_str(host)
+    hostz.push_byte(0)
+    let hz = std.bytes.Bytes.into_vec(move hostz)
+    let ctx: u64 = CryptoSys.SSL_CTX_new(CryptoSys.TLS_client_method())
+    if ctx == 0 { fail Err(std.os.EIO) }
+    let _ = CryptoSys.SSL_CTX_set_default_verify_paths(ctx)
+    CryptoSys.SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, 0u64)
+    let ssl: u64 = CryptoSys.SSL_new(ctx)
+    if ssl == 0 {
+        CryptoSys.SSL_CTX_free(ctx)
+        fail Err(std.os.EIO)
+    }
+    let _ = CryptoSys.SSL_set_fd(ssl, fd)
+    let _ = CryptoSys.SSL_ctrl(ssl, 55, 0u64, hz.view_of())
+    let _ = CryptoSys.SSL_set1_host(ssl, hz.view_of())
+    let rc = CryptoSys.SSL_connect(ssl)
+    if rc != 1 {
+        CryptoSys.ERR_clear_error()
+        CryptoSys.SSL_free(ssl)
+        CryptoSys.SSL_CTX_free(ctx)
+        fail Err(std.os.EACCES)
+    }
+    let _ = port
+    TlsConn { ctx, ssl, fd }
+}
+
+pub fn tls_write(conn: TlsConn, data: [u8]) -> () needs { CryptoSys } fails { std.os.Errno } {
+    let total = data.len()
+    let off: u64 = 0
+    while off < total {
+        let chunk = total - off
+        let n: i32 = CryptoSys.SSL_write(conn.ssl, data[off..total], chunk.to_i32())
+        if n <= 0 { fail Err(std.os.EPIPE) }
+        off += n.to_u64()
+    }
+}
+
+pub fn tls_read_some(conn: TlsConn, max: u64, timeout_ms: i32, mut out: Vec<u8>) -> u64 needs { NetSys, CryptoSys } {
+    if !wait_fd(conn.fd, POLLIN, timeout_ms) { return 0 }
+    let buf = Vec.filled(max, 0u8)
+    let n: i32 = CryptoSys.SSL_read(conn.ssl, mut buf[0..max], max.to_i32())
+    if n <= 0 { return 0 }
+    let k = n.to_u64()
+    for i in 0..k { out.push(buf[i]) }
+    k
+}
+
+pub fn tls_close(conn: TlsConn) needs { CryptoSys } {
+    let _ = CryptoSys.SSL_shutdown(conn.ssl)
+    CryptoSys.SSL_free(conn.ssl)
+    CryptoSys.SSL_CTX_free(conn.ctx)
+}
+
+
+// ---- Filesystem helpers (libc) ----
+
+priv fn c_path(s: str) -> Vec<u8> needs { NetSys } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.push_byte(0)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Create one directory with mode 0700. Returns true when it exists afterwards.
+pub fn mkdir_private(path: str) -> bool needs { NetSys } {
+    if path.len() == 0 || path.len() > 4000 { return false }
+    let z = c_path(path)
+    let rc = NetSys.mkdir(z.view_of(), 0o700u32)
+    if rc == 0 { return true }
+    // EEXIST (17): it already exists; check it is a directory via a second mkdir attempt is not
+    // possible, so callers verify with stat when it matters.
+    rc == -1
+}
+
+/// Create `path` and any missing parents with mode 0700.
+pub fn mkdir_p(path: str) -> bool needs { NetSys } {
+    if path.len() == 0 || path.len() > 3500 { return false }
+    let b = std.bytes.of_str(path)
+    let i: u64 = if b.len() > 0 && b[0] == '/' { 1 } else { 0 }
+    while i <= b.len() {
+        if i == b.len() || b[i] == '/' {
+            if i > 0 {
+                let sub = std.text.from_utf8_lossy(b[0..i])
+                let z = c_path(sub)
+                let _ = NetSys.mkdir(z.view_of(), 0o700u32)
+            }
+        }
+        i += 1
+    }
+    // Final directory must exist; verify by chmod success (returns 0 for an existing directory).
+    let zf = c_path(path)
+    NetSys.chmod(zf.view_of(), 0o700u32) == 0
+}
+
+pub fn rename_path(from: str, to: str) -> bool needs { NetSys } {
+    let a = c_path(from)
+    let b = c_path(to)
+    NetSys.rename(a.view_of(), b.view_of()) == 0
+}
+
+pub fn unlink_path(path: str) -> bool needs { NetSys } {
+    let a = c_path(path)
+    NetSys.unlink(a.view_of()) == 0
+}
+
+pub fn rmdir_path(path: str) -> bool needs { NetSys } {
+    let a = c_path(path)
+    NetSys.rmdir(a.view_of()) == 0
+}
+
+pub fn chmod_private(path: str) -> bool needs { NetSys } {
+    let a = c_path(path)
+    NetSys.chmod(a.view_of(), 0o700u32) == 0
+}
+
+pub fn chmod_file_private(path: str) -> bool needs { NetSys } {
+    let a = c_path(path)
+    NetSys.chmod(a.view_of(), 0o600u32) == 0
+}

@@ -1,0 +1,234 @@
+/// BitTorrent peer wire protocol (BEP 3) message codec and transfer state helpers.
+///
+/// The same functions drive TCP connections and the isolated local-test socket pair.
+namespace bloodswarm.peer
+
+pub const BLOCK_SIZE: u64 = 16 * 1024
+pub const HANDSHAKE_LEN: u64 = 68
+pub const MAX_MESSAGE: u64 = 2 * 1024 * 1024 + 64
+
+pub const MSG_CHOKE: i32 = 0
+pub const MSG_UNCHOKE: i32 = 1
+pub const MSG_INTERESTED: i32 = 2
+pub const MSG_NOT_INTERESTED: i32 = 3
+pub const MSG_HAVE: i32 = 4
+pub const MSG_BITFIELD: i32 = 5
+pub const MSG_REQUEST: i32 = 6
+pub const MSG_PIECE: i32 = 7
+pub const MSG_CANCEL: i32 = 8
+pub const MSG_EXTENDED: i32 = 20
+
+@derive(Copy)
+pub enum PeerErr {
+    Io,
+    Timeout,
+    Closed,
+    BadHandshake,
+    BadLength,
+    BadPayload,
+    Choked,
+    OutOfRange,
+}
+
+pub fn PeerErr.text(e: PeerErr) -> str {
+    match e {
+        .Io => "socket I/O error"
+        .Timeout => "peer timed out"
+        .Closed => "peer closed the connection"
+        .BadHandshake => "invalid or mismatched peer handshake"
+        .BadLength => "peer message exceeds the size limit"
+        .BadPayload => "invalid peer message payload"
+        .Choked => "peer choked the connection"
+        .OutOfRange => "peer requested an out-of-range block"
+    }
+}
+
+@derive(Copy)
+pub struct Handshake {
+    pub reserved: [u8; 8] = [0u8; 8]
+    pub info_hash: [u8; 20] = [0u8; 20]
+    pub peer_id: [u8; 20] = [0u8; 20]
+}
+
+pub struct Message {
+    pub id: i32 = -1
+    pub payload: Vec<u8> = []
+}
+
+pub struct PieceData {
+    pub index: u32 = 0
+    pub begin: u32 = 0
+    pub data: Vec<u8> = []
+}
+
+pub fn put_be32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 0xff).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push((v & 0xff).to_u8())
+}
+
+pub fn read_be32(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24) | (b[off + 1].to_u32() << 16) | (b[off + 2].to_u32() << 8) | b[off + 3].to_u32()
+}
+
+/// Build a 68-byte handshake. Sets the extension-protocol bit and the v2-capable bit.
+pub fn build_handshake(info_hash: [u8; 20], peer_id: [u8; 20]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(19)
+    out.push_str("BitTorrent protocol")
+    // reserved: byte 5 bit 0x10 = BEP 10 extension protocol; byte 7 bit 0x10 = BEP 52 v2.
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0x10)
+    out.push_byte(0)
+    out.push_byte(0x10)
+    out.push_bytes(info_hash[0..20])
+    out.push_bytes(peer_id[0..20])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn parse_handshake(b: [u8]) -> Handshake fails { PeerErr } {
+    if b.len() < HANDSHAKE_LEN { fail .BadHandshake }
+    if b[0] != 19 { fail .BadHandshake }
+    let proto = std.bytes.of_str("BitTorrent protocol")
+    for i in 0..19u64 {
+        if b[1 + i] != proto[i] { fail .BadHandshake }
+    }
+    let h = Handshake {}
+    for i in 0..8u64 { h.reserved[i] = b[20 + i] }
+    for i in 0..20u64 {
+        h.info_hash[i] = b[28 + i]
+        h.peer_id[i] = b[48 + i]
+    }
+    h
+}
+
+pub fn send_handshake(fd: i32, info_hash: [u8; 20], peer_id: [u8; 20]) -> () needs { bloodswarm.native.NetSys } fails { PeerErr } {
+    let h = build_handshake(info_hash, peer_id)
+    try { bloodswarm.native.send_all(fd, h.view_of())? } catch { _ => fail .Io }
+}
+
+priv fn exact_bytes(fd: i32, need: u64, timeout_ms: i32) -> Vec<u8> needs { bloodswarm.native.NetSys } fails { PeerErr } {
+    let out: Vec<u8> = []
+    if need == 0 { return out }
+    while out.len() < need {
+        let want = need - out.len()
+        let n = bloodswarm.native.recv_some(fd, want, timeout_ms, mut out)
+        if n == 0 {
+            // Readable with no bytes means the peer closed; otherwise the timeout expired.
+            if bloodswarm.native.wait_fd(fd, bloodswarm.native.POLLIN, 0) { fail .Closed }
+            fail .Timeout
+        }
+    }
+    out
+}
+
+pub fn recv_handshake(fd: i32, timeout_ms: i32) -> Handshake needs { bloodswarm.native.NetSys } fails { PeerErr } {
+    let b = exact_bytes(fd, HANDSHAKE_LEN, timeout_ms)?
+    parse_handshake(b.view_of())?
+}
+
+/// Send one length-prefixed peer message.
+pub fn send_msg(fd: i32, id: i32, payload: [u8]) -> () needs { bloodswarm.native.NetSys } fails { PeerErr } {
+    let plen = payload.len()
+    if plen + 1 > MAX_MESSAGE { fail .BadLength }
+    let frame = std.bytes.Bytes.new()
+    frame.push_byte(((plen + 1) >> 24 & 0xff).to_u8())
+    frame.push_byte(((plen + 1) >> 16 & 0xff).to_u8())
+    frame.push_byte(((plen + 1) >> 8 & 0xff).to_u8())
+    frame.push_byte(((plen + 1) & 0xff).to_u8())
+    frame.push_byte(id.to_u8())
+    frame.push_bytes(payload)
+    let fv = std.bytes.Bytes.into_vec(move frame)
+    try { bloodswarm.native.send_all(fd, fv.view_of())? } catch { _ => fail .Io }
+}
+
+pub fn send_keepalive(fd: i32) -> () needs { bloodswarm.native.NetSys } fails { PeerErr } {
+    let z: [u8; 4] = [0, 0, 0, 0]
+    try { bloodswarm.native.send_all(fd, z[0..4])? } catch { _ => fail .Io }
+}
+
+/// Read one message. A keepalive returns id -1. Enforces the maximum message length.
+pub fn recv_msg(fd: i32, timeout_ms: i32) -> Message needs { bloodswarm.native.NetSys } fails { PeerErr } {
+    let hdr = exact_bytes(fd, 4, timeout_ms)?
+    let len = read_be32(hdr.view_of(), 0).to_u64()
+    if len == 0 { return Message { id: -1 } }
+    if len > MAX_MESSAGE { fail .BadLength }
+    let body = exact_bytes(fd, len, timeout_ms)?
+    let id = body[0].to_i32()
+    let payload: Vec<u8> = []
+    for i in 1..len { payload.push(body[i]) }
+    Message { id, payload }
+}
+
+pub fn build_have(index: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_be32(mut out, index)
+    out
+}
+
+pub fn build_request(index: u32, begin: u32, length: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_be32(mut out, index)
+    put_be32(mut out, begin)
+    put_be32(mut out, length)
+    out
+}
+
+pub fn parse_request(payload: [u8]) -> (u32, u32, u32) fails { PeerErr } {
+    if payload.len() != 12 { fail .BadPayload }
+    (read_be32(payload, 0), read_be32(payload, 4), read_be32(payload, 8))
+}
+
+pub fn build_piece(index: u32, begin: u32, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_be32(mut out, index)
+    put_be32(mut out, begin)
+    for i in 0..data.len() { out.push(data[i]) }
+    out
+}
+
+pub fn parse_piece(payload: [u8]) -> PieceData fails { PeerErr } {
+    if payload.len() < 8 { fail .BadPayload }
+    let d = PieceData {}
+    d.index = read_be32(payload, 0)
+    d.begin = read_be32(payload, 4)
+    let n = payload.len() - 8
+    for i in 0..n { d.data.push(payload[8 + i]) }
+    d
+}
+
+pub fn parse_have(payload: [u8]) -> u32 fails { PeerErr } {
+    if payload.len() != 4 { fail .BadPayload }
+    read_be32(payload, 0)
+}
+
+// ---- Bitfield helpers ----
+
+pub fn bf_new(pieces: u64) -> Vec<u8> {
+    Vec.filled((pieces + 7) / 8, 0u8)
+}
+
+pub fn bf_set(mut bf: Vec<u8>, i: u64) {
+    let byte = i / 8
+    if byte >= bf.len() { return }
+    let sh = (7 - (i % 8)).to_u8()
+    bf[byte] = bf[byte] | (1u8 << sh)
+}
+
+pub fn bf_has(bf: Vec<u8>, i: u64) -> bool {
+    let byte = i / 8
+    if byte >= bf.len() { return false }
+    let sh = (7 - (i % 8)).to_u8()
+    ((bf[byte] >> sh) & 1u8) == 1u8
+}
+
+pub fn bf_all(pieces: u64) -> Vec<u8> {
+    let bf = bf_new(pieces)
+    for i in 0..pieces { bf_set(mut bf, i) }
+    bf
+}

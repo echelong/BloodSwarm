@@ -1,0 +1,23 @@
+Package {
+    name: "bloodswarm"
+    version: "0.1.0"
+    entry: "bloodswarm.main"
+    toolchain: "0.0.25"
+    caps: [.Env, .Fs, .Stdio, .Process, .Net, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+    ]
+    ffi: Ffi {
+        symbols: [
+            "socket", "bind", "connect", "listen", "accept", "send", "recv", "setsockopt", "getsockname",
+            "poll", "close", "shutdown", "getrandom", "read", "write", "socketpair", "getifaddrs",
+            "freeifaddrs", "if_nametoindex", "mkdir", "unlink", "rmdir", "rename", "chmod",
+            "SHA1", "SHA256", "RAND_bytes",
+            "TLS_client_method", "SSL_CTX_new", "SSL_CTX_free", "SSL_CTX_set_default_verify_paths",
+            "SSL_CTX_set_verify", "SSL_new", "SSL_free", "SSL_set_fd", "SSL_set1_host", "SSL_ctrl",
+            "SSL_connect", "SSL_read", "SSL_write", "SSL_shutdown", "SSL_get_error", "ERR_clear_error",
+        ]
+        linux: Link { libs: ["ssl", "crypto"] }
+    }
+}
