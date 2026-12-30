@@ -101,4 +101,4 @@ jobs:
         with:
           name: independent-download-only-evidence
           path: ${{ runner.temp }}/bloodswarm-independent-evidence
-          if-no-files-found: warning
+          if-no-files-found: warn
