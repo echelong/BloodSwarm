@@ -102,6 +102,7 @@ jobs:
           sudo cp -a "$HOME/.cache/blood" /tmp/bs-ci/home/.cache/blood
           sudo chmod -R a+rX /tmp/bs-ci
           sudo chmod 1777 /tmp/bs-ci/evidence
+          sudo sh -c 'cd /tmp/bs-ci/repo && HOME=/tmp/bs-ci/home BLOOD_TOOLCHAIN=0.0.25 /tmp/bs-ci/home/.blood/bin/blood pkg fetch'
           sudo env "HOME=/tmp/bs-ci/home" "BLOOD_TOOLCHAIN=0.0.25" \
             "BLOODSWARM_REF_PYTHON=/tmp/refclient-venv/bin/python" \
             "BLOODSWARM_BLOOD=/tmp/bs-ci/home/.blood/bin/blood" \
