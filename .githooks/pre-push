@@ -1,0 +1,5 @@
+#!/bin/sh
+# Inspect every outgoing commit on every affected reference.
+set -eu
+ROOT=$(git rev-parse --show-toplevel)
+python3 "$ROOT/scripts/git_identity.py" check-push

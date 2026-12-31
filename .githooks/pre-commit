@@ -1,0 +1,5 @@
+#!/bin/sh
+# Verify the effective author and committer identities.
+set -eu
+ROOT=$(git rev-parse --show-toplevel)
+python3 "$ROOT/scripts/git_identity.py" check-identity

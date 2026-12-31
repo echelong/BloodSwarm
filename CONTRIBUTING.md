@@ -33,3 +33,5 @@ BLOODSWARM_RELEASE_RPATH=1 BLOOD_CC=tools/wgpu-cc blood build -o bloodswarm
 ## Commits and pull requests
 
 Make focused commits with a clear reason. Describe what you ran and what you could not verify. Screenshots in pull requests must use synthetic data and must not show unrelated desktop windows, personal paths, magnets, passkeys or peer addresses.
+
+The sole authorized Git identity is echelong `<186010546+echelong@users.noreply.github.com>`. Do not add AI co-author trailers, generated-by signatures or promotional attribution. After cloning, run `sh scripts/install-git-hooks.sh`. See `AGENTS.md`.

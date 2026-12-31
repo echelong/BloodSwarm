@@ -23,6 +23,11 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Verify Git identity policy
+        run: python3 scripts/git_identity.py check-all
 
       - name: Install build prerequisites
         run: |
@@ -68,6 +73,11 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Verify Git identity policy
+        run: python3 scripts/git_identity.py check-all
 
       - name: Install build and traffic-inspection prerequisites
         run: |

@@ -1,0 +1,5 @@
+#!/bin/sh
+# Reject prohibited co-author trailers and AI attribution.
+set -eu
+ROOT=$(git rev-parse --show-toplevel)
+python3 "$ROOT/scripts/git_identity.py" check-message "$1"

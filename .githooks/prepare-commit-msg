@@ -1,0 +1,6 @@
+#!/bin/sh
+# Strip known automatically generated AI attribution before the message is finalized.
+set -eu
+ROOT=$(git rev-parse --show-toplevel)
+MSG_FILE=$1
+python3 "$ROOT/scripts/git_identity.py" strip-message "$MSG_FILE"
