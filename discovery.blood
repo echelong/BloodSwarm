@@ -1,0 +1,279 @@
+/// Outbound-only BEP 5 DHT peer lookup with BEP 43 read-only behaviour.
+///
+/// Scope and safety:
+///   * explicit per-job opt-in only; off by default; refused for private torrents;
+///   * every UDP socket is bound to the validated tunnel device and source address;
+///   * only `get_peers` queries are sent with the top-level BEP 43 "ro": 1 key;
+///   * no announce_peer, no ping/put, no responses to incoming queries, no listener;
+///   * only IPv4 compact peer/node entries are read; IPv6 is ignored;
+///   * the tunnel is revalidated before every query and the lookup stops on loss.
+namespace bloodswarm.discovery
+
+pub struct Config {
+    pub info_hash: [u8; 20] = [0u8; 20],
+    pub device: str = ""
+    pub local_ip: str = ""
+    pub test_mode: bool = false
+    pub is_private: bool = false
+    pub max_queries: u64 = 24
+    pub timeout_ms: u64 = 120_000
+}
+
+pub struct Result {
+    pub ok: bool = false
+    pub peers: Vec<bloodswarm.tracker.PeerAddr> = []
+    pub queries_sent: u64 = 0
+    pub responses: u64 = 0
+    pub nodes_seen: u64 = 0
+    pub error: str = ""
+    pub elapsed_ms: u64 = 0
+    pub protection_lost: bool = false
+}
+
+priv fn endpoint_allowed(ip: [u8; 4], test_mode: bool) -> bool {
+    if test_mode { return bloodswarm.tracker.is_private_or_local(ip) && ip[0] != 0 }
+    !bloodswarm.tracker.is_private_or_local(ip)
+}
+
+priv fn same_endpoint(a: bloodswarm.tracker.PeerAddr, b: bloodswarm.tracker.PeerAddr) -> bool {
+    a.port == b.port && a.ip[0] == b.ip[0] && a.ip[1] == b.ip[1] && a.ip[2] == b.ip[2] && a.ip[3] == b.ip[3]
+}
+
+priv fn contains_endpoint(list: Vec<bloodswarm.tracker.PeerAddr>, pa: bloodswarm.tracker.PeerAddr) -> bool {
+    for i in 0..list.len() {
+        if same_endpoint(list[i], pa) { return true }
+    }
+    false
+}
+
+priv fn peer_acceptable(peers: Vec<bloodswarm.tracker.PeerAddr>, pa: bloodswarm.tracker.PeerAddr, test_mode: bool) -> bool {
+    if pa.port == 0 || !endpoint_allowed(pa.ip, test_mode) { return false }
+    if contains_endpoint(peers, pa) { return false }
+    peers.len() < 256
+}
+
+/// Query one DHT node with a read-only get_peers request and return any peers
+/// and closer nodes found in that single response.
+/// Returns (responded, protection_lost, found_peers, found_nodes).
+priv fn query_node(
+    cfg: Config, node: bloodswarm.tracker.PeerAddr, our_id: [u8; 20],
+) -> (bool, bool, Vec<bloodswarm.tracker.PeerAddr>, Vec<bloodswarm.tracker.PeerAddr>) needs { bloodswarm.native.NetSys } {
+    let mut_peers: Vec<bloodswarm.tracker.PeerAddr> = []
+    let mut_nodes: Vec<bloodswarm.tracker.PeerAddr> = []
+    let fd = try { bloodswarm.native.udp_socket_v4()? } catch { _ => return (false, false, mut_peers, mut_nodes) }
+    if !bloodswarm.native.try_bind_device(fd, cfg.device.clone()) {
+        bloodswarm.native.close_fd(fd)
+        return (false, true, mut_peers, mut_nodes)
+    }
+    let (lok, lip) = bloodswarm.tracker.parse_ipv4(cfg.local_ip.clone())
+    if !lok {
+        bloodswarm.native.close_fd(fd)
+        return (false, true, mut_peers, mut_nodes)
+    }
+    let bound = try { bloodswarm.native.bind_addr(fd, bloodswarm.native.sockaddr_v4(lip, 0))?; true } catch { _ => false }
+    if !bound {
+        bloodswarm.native.close_fd(fd)
+        return (false, true, mut_peers, mut_nodes)
+    }
+    let connected = try { bloodswarm.native.connect_addr(fd, bloodswarm.native.sockaddr_v4(node.ip, node.port))?; true } catch { _ => false }
+    if !connected {
+        bloodswarm.native.close_fd(fd)
+        return (false, false, mut_peers, mut_nodes)
+    }
+    let txb = [0u8; 4]
+    let _ = try { bloodswarm.native.fill_random(mut txb[0..4])?; true } catch { _ => false }
+    let tx = std.bytes.Bytes.new()
+    for i in 0..4u64 { tx.push_byte(txb[i]) }
+    let txv = std.bytes.Bytes.into_vec(move tx)
+    let a = bloodswarm.bencode.DictBuilder.new()
+    let _b1 = try { a.bytes("id", our_id[0..20])?; a.bytes("info_hash", cfg.info_hash[0..20])?; true } catch { _ => false }
+    if !_b1 {
+        bloodswarm.native.close_fd(fd)
+        return (false, false, mut_peers, mut_nodes)
+    }
+    let ab = a.finish()
+    let root = bloodswarm.bencode.DictBuilder.new()
+    let _b2 = try {
+        root.raw("a", ab.view_of())?
+        root.bytes("q", std.bytes.of_str("get_peers").view_of())?
+        // BEP 43: read-only node marker in the top-level message dictionary.
+        root.int("ro", 1)?
+        root.bytes("t", txv.view_of())?
+        root.bytes("y", std.bytes.of_str("q").view_of())?
+        true
+    } catch { _ => false }
+    if !_b2 {
+        bloodswarm.native.close_fd(fd)
+        return (false, false, mut_peers, mut_nodes)
+    }
+    let msg = root.finish()
+    let sent = try { bloodswarm.native.NetSys.send(fd, msg.view_of(), msg.len(), 0)? } catch { _ => -1i64 }
+    if sent <= 0 {
+        bloodswarm.native.close_fd(fd)
+        return (false, false, mut_peers, mut_nodes)
+    }
+    if !bloodswarm.native.wait_fd(fd, bloodswarm.native.POLLIN, 1500) {
+        bloodswarm.native.close_fd(fd)
+        return (false, false, mut_peers, mut_nodes)
+    }
+    let buf = Vec.filled(4096, 0u8)
+    let n = try { bloodswarm.native.NetSys.recv(fd, mut buf[0..4096], 4096, 0)? } catch { _ => 0i64 }
+    bloodswarm.native.close_fd(fd)
+    if n <= 0 { return (false, false, mut_peers, mut_nodes) }
+    let nl = n.to_u64()
+    let payload: Vec<u8> = []
+    for i in 0..nl { payload.push(buf[i]) }
+    let doc = try { bloodswarm.bencode.parse(move payload)? } catch { _ => return (false, false, mut_peers, mut_nodes) }
+    if doc.nodes[doc.root].kind != bloodswarm.bencode.Kind.Dict { return (false, false, mut_peers, mut_nodes) }
+    // Only accept responses ("r") with our transaction id. Error queries and
+    // anything else are ignored; we never answer incoming queries.
+    let y_idx = match bloodswarm.bencode.Doc.get(doc, doc.root, "y") {
+        .Some(x) => x,
+        .None => { return (false, false, mut_peers, mut_nodes) }
+    }
+    if doc.nodes[y_idx].kind != bloodswarm.bencode.Kind.Bytes { return (false, false, mut_peers, mut_nodes) }
+    let yv = bloodswarm.bencode.Doc.bytes(doc, y_idx)
+    if yv.len() != 1 || yv[0] != 'r' { return (false, false, mut_peers, mut_nodes) }
+    let t_idx = match bloodswarm.bencode.Doc.get(doc, doc.root, "t") {
+        .Some(x) => x,
+        .None => { return (false, false, mut_peers, mut_nodes) }
+    }
+    if doc.nodes[t_idx].kind != bloodswarm.bencode.Kind.Bytes { return (false, false, mut_peers, mut_nodes) }
+    let tv = bloodswarm.bencode.Doc.bytes(doc, t_idx)
+    if tv.len() != 4 { return (false, false, mut_peers, mut_nodes) }
+    for i in 0..4u64 { if tv[i] != txv[i] { return (false, false, mut_peers, mut_nodes) } }
+    let r_idx = match bloodswarm.bencode.Doc.get(doc, doc.root, "r") {
+        .Some(x) => x,
+        .None => { return (false, false, mut_peers, mut_nodes) }
+    }
+    if doc.nodes[r_idx].kind != bloodswarm.bencode.Kind.Dict { return (false, false, mut_peers, mut_nodes) }
+    // Peer values: list of 6-byte compact IPv4:port strings.
+    match bloodswarm.bencode.Doc.get(doc, r_idx, "values") {
+        .Some(vi) => {
+            if doc.nodes[vi].kind == bloodswarm.bencode.Kind.List {
+                let cnt = bloodswarm.bencode.Doc.count(doc, vi)
+                if cnt <= 512 {
+                    for k in 0..cnt {
+                        let item = try { bloodswarm.bencode.Doc.list_at(doc, vi, k)? } catch { _ => continue }
+                        if doc.nodes[item].kind != bloodswarm.bencode.Kind.Bytes { continue }
+                        let vb = bloodswarm.bencode.Doc.bytes(doc, item)
+                        if vb.len() != 6 { continue }
+                        let pa = bloodswarm.tracker.PeerAddr {
+                            ip: [vb[0], vb[1], vb[2], vb[3]],
+                            port: ((vb[4].to_u32() << 8) | vb[5].to_u32()).to_u16(),
+                        }
+                        if peer_acceptable(mut_peers, pa, cfg.test_mode) { mut_peers.push(pa.clone()) }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    // Closer nodes: compact 26-byte records (20-byte id + 4-byte IPv4 + 2-byte port).
+    match bloodswarm.bencode.Doc.get(doc, r_idx, "nodes") {
+        .Some(ni) => {
+            if doc.nodes[ni].kind == bloodswarm.bencode.Kind.Bytes {
+                let nb = bloodswarm.bencode.Doc.bytes(doc, ni)
+                let cnt = nb.len() / 26
+                for k in 0..cnt {
+                    let off = k * 26
+                    let pa = bloodswarm.tracker.PeerAddr {
+                        ip: [nb[off + 20], nb[off + 21], nb[off + 22], nb[off + 23]],
+                        port: ((nb[off + 24].to_u32() << 8) | nb[off + 25].to_u32()).to_u16(),
+                    }
+                    if pa.port > 0 && endpoint_allowed(pa.ip, cfg.test_mode) && !contains_endpoint(mut_nodes, pa) && mut_nodes.len() < 128 {
+                        mut_nodes.push(pa.clone())
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    (true, false, mut_peers, mut_nodes)
+}
+
+/// Run one explicit outbound-only public DHT lookup for a confirmed public hash.
+pub fn lookup(cfg: Config) -> Result needs { bloodswarm.native.NetSys, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let res = Result {}
+    let start_ms = bloodswarm.native.now_ms()
+    if cfg.is_private {
+        res.error = "public discovery is permanently disabled for private torrents (BEP 27)"
+        return res
+    }
+    let (pol_ok, vip, pol_err) = bloodswarm.policy.validate_tunnel(cfg.device.clone(), cfg.local_ip.clone())
+    if !pol_ok {
+        res.error = pol_err
+        return res
+    }
+    let local_ip_s = bloodswarm.policy.ipv4_text(vip)
+    let tunnel_index = bloodswarm.native.interface_index(cfg.device.clone())
+    let our_id = [0u8; 20]
+    let _ = try { bloodswarm.native.fill_random(mut our_id[0..20])?; true } catch { _ => false }
+    let mut_nodes: Vec<bloodswarm.tracker.PeerAddr> = []
+    let seen: Vec<bloodswarm.tracker.PeerAddr> = []
+    let mut_peers: Vec<bloodswarm.tracker.PeerAddr> = []
+    // Bootstrap routers (fixed public DHT bootstrap hostnames, port 6881).
+    let boot_hosts: Vec<str> = []
+    boot_hosts.push("router.bittorrent.com".clone())
+    boot_hosts.push("router.utorrent.com".clone())
+    boot_hosts.push("dht.transmissionbt.com".clone())
+    for bi in 0..boot_hosts.len() {
+        let ips = bloodswarm.tracker.resolve_host_bound(boot_hosts[bi].clone(), cfg.device.clone(), local_ip_s.clone(), cfg.test_mode)
+        for ii in 0..ips.len() {
+            if ips[ii][0] == 0 { continue }
+            let pa = bloodswarm.tracker.PeerAddr { ip: ips[ii], port: 6881u16 }
+            if endpoint_allowed(pa.ip, cfg.test_mode) && !contains_endpoint(seen, pa) && !contains_endpoint(mut_nodes, pa) && mut_nodes.len() < 128 {
+                mut_nodes.push(pa.clone())
+            }
+        }
+    }
+    if mut_nodes.len() == 0 {
+        res.error = "DHT bootstrap hostnames did not resolve through the bound tunnel resolver"
+        res.elapsed_ms = bloodswarm.native.now_ms() - start_ms
+        return res
+    }
+    let max_q = if cfg.max_queries == 0 { 1 } else if cfg.max_queries > 64 { 64 } else { cfg.max_queries }
+    let mut_i: u64 = 0
+    while mut_i < mut_nodes.len() && res.queries_sent < max_q && mut_peers.len() < 32 {
+        if bloodswarm.native.now_ms() - start_ms > cfg.timeout_ms { break }
+        // Revalidate the tunnel before every outbound datagram.
+        let (tok, terr) = bloodswarm.policy.revalidate_tunnel(cfg.device.clone(), vip, tunnel_index)
+        if !tok {
+            res.protection_lost = true
+            res.error = "VPN lost · Downloads paused — ${terr}"
+            res.elapsed_ms = bloodswarm.native.now_ms() - start_ms
+            return res
+        }
+        let node = mut_nodes[mut_i].clone()
+        mut_i += 1
+        if contains_endpoint(seen, node) { continue }
+        seen.push(node.clone())
+        let mut_cfg = cfg
+        mut_cfg.local_ip = local_ip_s.clone()
+        let (responded, _prot, found_peers, found_nodes) = query_node(mut_cfg, node, our_id)
+        res.queries_sent += 1
+        if responded { res.responses += 1 }
+        for k in 0..found_peers.len() {
+            let pa = found_peers[k].clone()
+            if peer_acceptable(mut_peers, pa, cfg.test_mode) { mut_peers.push(pa.clone()) }
+        }
+        for k in 0..found_nodes.len() {
+            let pa = found_nodes[k].clone()
+            if !contains_endpoint(seen, pa) && !contains_endpoint(mut_nodes, pa) && mut_nodes.len() < 128 {
+                mut_nodes.push(pa.clone())
+            }
+        }
+    }
+    res.nodes_seen = mut_nodes.len()
+    res.peers = mut_peers
+    res.ok = res.peers.len() > 0
+    if res.peers.len() == 0 {
+        if res.responses == 0 {
+            res.error = "public DHT discovery got no responses through the tunnel"
+        } else {
+            res.error = "public DHT discovery completed but returned no peers"
+        }
+    }
+    res.elapsed_ms = bloodswarm.native.now_ms() - start_ms
+    res
+}

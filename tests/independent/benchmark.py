@@ -38,7 +38,8 @@ TRACKER_IP = "10.99.0.3"
 PROXY_IP = "10.99.0.4"
 BS_IP = "10.99.0.1"
 SEED_PORT = 6881
-SIZE = 16 * 1024 * 1024
+SIZE = int(os.environ.get("BS_BENCH_SIZE", str(16 * 1024 * 1024)))
+ITERS = int(os.environ.get("BS_BENCH_ITERS", "1"))
 PIECE_LEN = 262144
 NAME = "bench.bin"
 REF_PY = os.environ.get("BLOODSWARM_REF_PYTHON", "/tmp/refclient-venv/bin/python")
@@ -63,9 +64,18 @@ def make_fixture(root: Path, tracker_url: str):
     seed_root = root / "seed_data"
     seed_root.mkdir(parents=True)
     rng = random.Random(0xB3)
-    data = rng.randbytes(SIZE)
-    (seed_root / NAME).write_bytes(data)
-    pieces = b"".join(hashlib.sha1(data[o:o + PIECE_LEN]).digest() for o in range(0, SIZE, PIECE_LEN))
+    hasher = hashlib.sha256()
+    pieces = b""
+    path = seed_root / NAME
+    remaining = SIZE
+    with path.open("wb") as fh:
+        while remaining > 0:
+            n = PIECE_LEN if remaining > PIECE_LEN else remaining
+            chunk = rng.randbytes(n)
+            fh.write(chunk)
+            hasher.update(chunk)
+            pieces += hashlib.sha1(chunk).digest()
+            remaining -= n
     info = {"length": SIZE, "name": NAME, "piece length": PIECE_LEN, "pieces": pieces}
     torrent_path = root / "bench.torrent"
     torrent_path.write_bytes(bencode({"announce": tracker_url, "info": info}))
@@ -77,7 +87,7 @@ def make_fixture(root: Path, tracker_url: str):
         "seed_root": str(seed_root),
         "name": NAME,
         "total_size": SIZE,
-        "sha256": hashlib.sha256(data).hexdigest(),
+        "sha256": hasher.hexdigest(),
         "pieces": SIZE // PIECE_LEN,
     }
 
@@ -257,7 +267,7 @@ def main():
     evidence_dir = Path(os.environ.get("BS_BENCH_DIR", tempfile.mkdtemp(prefix="bs-bench-")))
     evidence_dir.mkdir(parents=True, exist_ok=True)
     fixture_root = evidence_dir / "fixture"
-    fixture_root.mkdir()
+    fixture_root.mkdir(exist_ok=True)
     net = TestNetwork()
     proxy = BenchProxy()
     tracker = BenchTracker(proxy.port, PROXY_IP)
@@ -275,7 +285,14 @@ def main():
                "network": "isolated user+net namespace; client TUN tun0 + alt0, server dummy0; same seeder, tracker, throttle",
                "runs": []}
     try:
-        for run_idx, (label, limit) in enumerate((("throttled_4MBps", 4_000_000), ("uncapped", 0))):
+        conditions = [("throttled_4MBps", 4_000_000), ("uncapped", 0)]
+        run_idx = 0
+        for iter_idx in range(ITERS):
+          for label, limit in conditions:
+            # Alternate client order each iteration.
+            order = ("bloodswarm", "libtorrent") if iter_idx % 2 == 0 else ("libtorrent", "bloodswarm")
+            label = f"{label}_iter{iter_idx+1}"
+            run_idx += 1
             seed_port = SEED_PORT + run_idx * 8
             proxy.seed_port = seed_port
             seeder = BenchSeeder(manifest, limit, port=seed_port)
@@ -296,10 +313,27 @@ def main():
             libdir = str(REPO / ".native" / "wgpu" / "lib")
             benv["LD_LIBRARY_PATH"] = libdir + (":" + env_base["LD_LIBRARY_PATH"] if env_base.get("LD_LIBRARY_PATH") else "")
             seeder_before = seeder.snapshot()
-            bres = net.run_blood(
-                ["/usr/bin/time", "-f", "%e %U %S %M", "-o", str(btime), str(binary), "--bloodswarm-worker", str(bjob)],
-                benv, str(REPO), timeout=180,
-            )
+            timeout_s = max(180, int(SIZE / max(limit, 1_000_000)) + 120) if limit else max(180, int(SIZE / 5_000_000) + 120)
+            def run_blood():
+                return net.run_blood(
+                    ["/usr/bin/time", "-f", "%e %U %S %M", "-o", str(btime), str(binary), "--bloodswarm-worker", str(bjob)],
+                    benv, str(REPO), timeout=timeout_s,
+                )
+            def run_lt():
+                return net.run_blood(
+                    ["/usr/bin/time", "-f", "%e %U %S %M", "-o", str(ltime), REF_PY, str(helper),
+                     manifest["torrent_path"], str(ldest), str(lresult), str(timeout_s)],
+                    env_base, str(REPO), timeout=timeout_s,
+                )
+            ldest = evidence_dir / f"dest_libtorrent_{label}"
+            lresult = evidence_dir / f"result_libtorrent_{label}.json"
+            ltime = evidence_dir / f"time_libtorrent_{label}.txt"
+            if order[0] == "libtorrent":
+                seeder_before_lt = seeder.snapshot()
+                lres = run_lt()
+                seeder_after_lt = seeder.snapshot()
+            seeder_before = seeder.snapshot()
+            bres = run_blood()
             seeder_after = seeder.snapshot()
             bst = {}
             try:
@@ -312,7 +346,7 @@ def main():
             bfile = bdest / NAME
             bsha = hashlib.sha256(bfile.read_bytes()).hexdigest() if bfile.is_file() else ""
             results["runs"].append({
-                "label": label, "client": "BloodSwarm 0.3.0-alpha.1 engine (worker mode)",
+                "label": label, "client": "BloodSwarm 0.3.0-alpha.2 engine (worker mode)",
                 "throttle_bps": limit, "exit_code": bres.get("exit_code"),
                 "status": {k: bst.get(k) for k in ("state", "elapsed_ms", "downloaded_bytes", "verified_bytes",
                                                      "total_download_bytes", "avg_speed_bps", "peak_speed_bps",
@@ -322,17 +356,13 @@ def main():
                 "stderr": bres.get("stderr", "")[-300:],
                 "seeder_before": seeder_before, "seeder_after": seeder_after,
             })
-            # libtorrent reference run.
-            ldest = evidence_dir / f"dest_libtorrent_{label}"
-            lresult = evidence_dir / f"result_libtorrent_{label}.json"
-            ltime = evidence_dir / f"time_libtorrent_{label}.txt"
-            seeder_before = seeder.snapshot()
-            lres = net.run_blood(
-                ["/usr/bin/time", "-f", "%e %U %S %M", "-o", str(ltime), REF_PY, str(helper),
-                 manifest["torrent_path"], str(ldest), str(lresult)],
-                env_base, str(REPO), timeout=180,
-            )
-            seeder_after = seeder.snapshot()
+            # libtorrent reference run, skipped here when it already ran first.
+            if order[0] != "libtorrent":
+                seeder_before_lt = seeder.snapshot()
+                lres = run_lt()
+                seeder_after_lt = seeder.snapshot()
+            seeder_before = seeder_before_lt
+            seeder_after = seeder_after_lt
             lj = {}
             if lresult.is_file():
                 try:
@@ -350,7 +380,12 @@ def main():
             })
             seeder.stop()
             time.sleep(0.3)
-        results["ok"] = all(r.get("exit_code") == 0 and r.get("sha256_ok") for r in results["runs"])
+        results["ok"] = all(
+            r.get("exit_code") == 0 and r.get("sha256_ok") and (
+                r.get("client", "").startswith("BloodSwarm") or (r.get("report") or {}).get("ok") is True
+            )
+            for r in results["runs"]
+        )
     finally:
         try:
             net.stop()

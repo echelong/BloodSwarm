@@ -31,6 +31,8 @@ params.save_path = dest
 total = params.ti.total_size()
 start = time.monotonic()
 handle = session.add_torrent(params)
+# The harness passes an explicit deadline. Keep a 30 s fallback only for the
+# original 16 MiB smoke runs; larger fixtures need more than 30 s at 4 MB/s.
 deadline = start + float(sys.argv[4]) if len(sys.argv) > 4 else start + 30.0
 done = False
 first_piece_at = None

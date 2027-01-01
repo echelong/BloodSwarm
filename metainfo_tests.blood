@@ -127,6 +127,107 @@ test "magnet links parse v1 hex, base32, v2 btmh and trackers" {
     assert bad2
 }
 
+test "v1 non-power-of-two piece length geometry parses" {
+    provide { bloodswarm.native.CryptoSys } {
+        // Fully synthetic multi-file fixture: non-power-of-two piece length and a
+        // final file whose offset sits above 2 GiB.
+        let pl: u64 = 2_500_000
+        let total: u64 = 2_560_123_456
+        let pc: u64 = 1_025
+        assert (pl & (pl - 1)) != 0
+        assert (total + pl - 1) / pl == pc
+        assert total - (pc - 1) * pl == 123_456
+        let last_normal = pl % 16_384
+        assert last_normal == 9_632
+        let final_rem = (total - (pc - 1) * pl) % 16_384
+        assert final_rem == 8_768
+
+        let files_len: Vec<u64> = []
+        files_len.push(total - 33_000_000u64)
+        for _i in 0..33u64 { files_len.push(1_000_000u64) }
+        let info = bloodswarm.bencode.DictBuilder.new()
+        let file_items: Vec<Vec<u8>> = []
+        for fi in 0..34u64 {
+            let entry = bloodswarm.bencode.DictBuilder.new()
+            entry.int("length", files_len[fi].to_i64())?
+            let enc = std.bytes.Bytes.new()
+            bloodswarm.bencode.encode_str(mut enc, "f${fi}.bin")
+            let item = std.bytes.Bytes.into_vec(move enc)
+            let comps: Vec<Vec<u8>> = [item]
+            entry.raw("path", bloodswarm.bencode.encode_list(comps).view_of())?
+            file_items.push(entry.finish())
+        }
+        info.raw("files", bloodswarm.bencode.encode_list(file_items).view_of())?
+        info.bytes("name", std.bytes.of_str("npot-fixture").view_of())?
+        info.int("piece length", pl.to_i64())?
+        let hashes = std.bytes.Bytes.new()
+        for i in 0..pc * 20u64 { hashes.push_byte(((i * 37) & 0xff).to_u8()) }
+        let hv = std.bytes.Bytes.into_vec(move hashes)
+        info.bytes("pieces", hv.view_of())?
+        let info_bytes = info.finish()
+        let root = bloodswarm.bencode.DictBuilder.new()
+        root.raw("info", info_bytes.view_of())?
+        let raw = root.finish()
+        let t = parse(move raw)?
+        assert t.has_v1 && !t.has_v2
+        assert t.piece_length == pl
+        assert t.total_length == total
+        assert t.piece_count == pc
+        assert t.pieces.len() == pc * 20
+        assert t.files.len() == 34
+        assert t.files[33].offset + t.files[33].length == total
+        assert t.files[33].offset > 2_000_000_000
+        // Offset above 2 GiB maps to the right piece.
+        let big_off = t.files[33].offset
+        assert big_off > 2_147_483_648u64
+        assert big_off / pl == 1_023
+        assert t.files[0].offset == 0
+    }
+}
+
+test "v2 and hybrid still require power-of-two piece lengths" {
+    provide { bloodswarm.native.CryptoSys } {
+        let data = make_data(70000, 9)
+        let files: Vec<BuildFile> = []
+        files.push(BuildFile { name: "hy.bin", data })
+        // Valid hybrid v2 build, then patch its piece length to a non-power-of-two
+        // value of the same encoded width (65536 -> 24000) to prove the parser's
+        // stricter BEP 52 rule.
+        let orig = build_torrent("hy.bin", 65536, files, true)?
+        let patched = std.bytes.Bytes.new()
+        let ob = orig.view_of()
+        let from = std.bytes.of_str("i65536e")
+        let to = std.bytes.of_str("i24000e")
+        let mut_done = false
+        let mut_i: u64 = 0
+        while mut_i < ob.len() {
+            if !mut_done && mut_i + 7 <= ob.len() {
+                let mut_eq = true
+                for k in 0..7u64 { if ob[mut_i + k] != from[k] { mut_eq = false } }
+                if mut_eq {
+                    for k in 0..7u64 { patched.push_byte(to[k]) }
+                    mut_i += 7
+                    mut_done = true
+                    continue
+                }
+            }
+            patched.push_byte(ob[mut_i])
+            mut_i += 1
+        }
+        assert mut_done
+        let pv = std.bytes.Bytes.into_vec(move patched)
+        let rejected = try { let _ = parse(move pv)?; false } catch { _ => true }
+        assert rejected
+        // Valid power-of-two v1 still accepted. Non-power-of-two v1 builds too.
+        let data2 = make_data(40000, 9)
+        let files2: Vec<BuildFile> = []
+        files2.push(BuildFile { name: "ok.bin", data: data2 })
+        let raw2 = build_torrent("ok.bin", 16384, files2, false)?
+        let t = parse(move raw2)?
+        assert t.piece_length == 16384 && t.piece_count == 3
+    }
+}
+
 test "unsafe metainfo paths and bad piece lengths are rejected" {
     provide { bloodswarm.native.CryptoSys } {
         let b = std.bytes.Bytes.new()
@@ -145,6 +246,42 @@ test "unsafe metainfo paths and bad piece lengths are rejected" {
         let rejected2 = try { let _ = parse(move raw2)?; false } catch { _ => true }
         assert rejected2
     }
+}
+
+test "hash and magnet input normalizes whitespace/case and accepts all required forms" {
+    let h1 = "0123456789abcdef0123456789abcdef01234567"
+    let m1 = parse_hash_or_magnet("  0123456789ABCDEF0123456789ABCDEF01234567 \t")?
+    assert m1.has_v1 && !m1.has_v2
+    assert to_hex(m1.info_hash_v1[0..20]) == h1
+    let m1b = parse_hash_or_magnet("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")?
+    assert m1b.has_v1 && !m1b.has_v2
+    assert to_hex(m1b.info_hash_v1[0..20]) == "0000000000000000000000000000000000000000"
+    let h2 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let m2 = parse_hash_or_magnet("0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF")?
+    assert m2.has_v2 && !m2.has_v1
+    assert to_hex(m2.info_hash_v2[0..32]) == h2
+    let m2mh = parse_hash_or_magnet("1220${h2}")?
+    assert m2mh.has_v2 && !m2mh.has_v1
+    assert to_hex(m2mh.info_hash_v2[0..32]) == h2
+    let hybrid = parse_hash_or_magnet("MAGNET:?xt=urn:btih:${h1}&xt=urn:btmh:1220${h2}&xt=dup")?
+    assert hybrid.has_v1 && hybrid.has_v2
+    assert to_hex(hybrid.info_hash_v1[0..20]) == h1
+    assert to_hex(hybrid.info_hash_v2[0..32]) == h2
+}
+
+test "invalid or conflicting hash and magnet inputs are rejected" {
+    assert (try { parse_hash_or_magnet("xyz")?; false } catch { _ => true })
+    assert (try { parse_hash_or_magnet("0123456789abcdef0123456789abcdef01234567ff")?; false } catch { _ => true })
+    assert (try { parse_hash_or_magnet("0123456789abcdef0123456789abcdef0123456g")?; false } catch { _ => true })
+    let c = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let d = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    assert (try { parse_hash_or_magnet("1221${c}")?; false } catch { _ => true })
+    assert (try { parse_hash_or_magnet("1220${c}gg")?; false } catch { _ => true })
+    let a = "0000000000000000000000000000000000000000"
+    let b = "1111111111111111111111111111111111111111"
+    assert (try { parse_hash_or_magnet("magnet:?xt=urn:btih:${a}&xt=urn:btih:${b}")?; false } catch { _ => true })
+    assert (try { parse_hash_or_magnet("magnet:?xt=urn:btmh:1220${c}&xt=urn:btmh:1220${d}")?; false } catch { _ => true })
+    assert (try { parse_hash_or_magnet("magnet:?dn=no-xt")?; false } catch { _ => true })
 }
 
 test "safe component and relative path rules" {

@@ -21,6 +21,15 @@ pub const STATE_STALLED: u8 = 4
 pub const STATE_PAUSED: u8 = 5
 pub const STATE_PROTECTION_LOST: u8 = 6
 
+/// Outstanding request cap from measured peer throughput (bytes/second).
+/// Allows about five seconds of in-flight 16 KiB blocks, bounded to 4..64, so a
+/// slow peer is not queued past the 7 s request deadline and a fast peer can
+/// fill the pipeline.
+pub fn pipeline_cap_for_bps(peer_bps: u64) -> u64 {
+    let cap = peer_bps * 5 / bloodswarm.peer.BLOCK_SIZE
+    if cap < 4 { 4 } else if cap > 64 { 64 } else { cap }
+}
+
 pub struct Policy {
     /// Isolated test swarm only: private endpoints, HTTP opt-in, test DNS file.
     /// Production tunnel validation still runs in test mode. The UI never
@@ -194,6 +203,7 @@ struct Announcer {
     last_status: str = ""
     lines: Vec<str> = []
     active_tier: u64 = 0
+    udp_fallback_done: bool = false
 }
 
 // Bounded background verification + disk writer. Up to three pieces are hashed and
@@ -297,6 +307,7 @@ struct Engine {
     last_progress_ms: u64 = 0
     last_bytes_seen: u64 = 0
     last_policy_check_ms: u64 = 0
+    route_fd: i32 = -1
     last_slow_check_ms: u64 = 0
     prog_path: str = ""
     cancel_path: str = ""
@@ -309,6 +320,8 @@ struct Engine {
     cancelled: bool = false
     stalled: bool = false
     done: bool = false
+    announced_started: bool = false
+    session_began_selected_complete: bool = false
 }
 
 pub fn Report.json(r: Report) -> str {
@@ -417,6 +430,37 @@ priv fn parent_dir(path: str) -> str {
     }
     if last == 0xFFFF_FFFF_FFFF_FFFF { return "" }
     std.text.from_utf8_lossy(b[0..last])
+}
+
+/// Bytes of pieces this session has verified, across the whole torrent.
+priv fn torrent_have_bytes(e: Engine) -> u64 {
+    let n: u64 = 0
+    for p in 0..e.pieces.len() {
+        if e.pieces[p].have { n += piece_actual_len(e, p) }
+    }
+    n
+}
+
+/// Whole-torrent remaining bytes. Selected-file completion is not treated as
+/// torrent completion: unselected pieces still count as left.
+priv fn torrent_left_bytes(e: Engine) -> u64 {
+    let total = e.t.total_length
+    let have = torrent_have_bytes(e)
+    if total > have { total - have } else { 0 }
+}
+
+priv fn torrent_is_complete(e: Engine) -> bool {
+    e.t.piece_count > 0 && torrent_left_bytes(e) == 0
+}
+
+priv fn announce_stopped_if_allowed(mut e: Engine) needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !e.announced_started || e.protection_lost { return }
+    let (ok, err) = bloodswarm.policy.revalidate_tunnel(e.device.clone(), e.local_ip, e.tunnel_index)
+    if !ok {
+        let _ = err
+        return
+    }
+    let (_stopped_ok, _peers) = announce_event(mut e, "stopped", torrent_have_bytes(e), torrent_left_bytes(e))
 }
 
 priv fn piece_actual_len(e: Engine, p: u64) -> u64 {
@@ -1080,8 +1124,7 @@ priv fn schedule_peer(mut e: Engine, peer_idx: u64, now: u64) needs { bloodswarm
     let elapsed_ms = if now > e.peers[peer_idx].start_ms { now - e.peers[peer_idx].start_ms } else { 1 }
     let peer_bps = e.peers[peer_idx].bytes_down * 1000 / elapsed_ms
     if peer_bps > 0 {
-        let cap = peer_bps * 5 / (bloodswarm.peer.BLOCK_SIZE * 1000)
-        let capped = if cap < 4 { 4 } else if cap > 64 { 64 } else { cap }
+        let capped = pipeline_cap_for_bps(peer_bps)
         if e.peers[peer_idx].pipeline > capped { e.peers[peer_idx].pipeline = capped }
     }
     let mut_again = true
@@ -1296,38 +1339,62 @@ priv fn announce_event(mut e: Engine, event: str, downloaded: u64, left: u64) ->
     let peers: Vec<bloodswarm.tracker.PeerAddr> = []
     let mut_ok = false
     let mut_err = ""
+    let mut_interval_secs: u64 = 0
+    let mut_last_ok_line = ""
     let now = bloodswarm.native.now_ms()
-    for ti in 0..e.ann.tiers.len() {
-        if mut_ok { break }
-        let tier = e.ann.tiers[ti].clone()
-        for ui in 0..tier.len() {
-            if ui >= 16 { break }
-            let url = tier[ui].clone()
-            let r = bloodswarm.tracker.announce(url.clone(), e.info_hash, e.peer_id, downloaded, left, event.clone(), e.allow_http, e.test_mode, e.device.clone(), e.local_ip)
-            if r.ok {
-                mut_ok = true
-                e.report.trackers_announced += 1
-                let iv = if r.interval > 0 { r.interval } else { 1800 }
-                let secs = if r.min_interval > 0 && iv < r.min_interval { r.min_interval } else { iv }
-                e.ann.interval_ms = secs * 1000
-                e.ann.next_ms = now + e.ann.interval_ms
-                e.ann.last_ok = true
-                e.ann.active_tier = ti
-                let line = "${mask_tracker_url(url)}: ok (interval ${secs}s; peers ${r.peers.len()})"
-                e.ann.last_status = line.clone()
-                push_tracker_line(mut e, line.clone())
-                for k in 0..r.peers.len() { peers.push(r.peers[k].clone()) }
-                break
-            } else {
-                e.report.tracker_errors += 1
-                if mut_err.len() == 0 { mut_err = r.error.clone() }
-                let line = "${mask_tracker_url(url)}: failed (${one_line(r.error)})"
-                push_tracker_line(mut e, line)
+    // HTTPS tiers are tried first through the bound tunnel, across every
+    // embedded HTTPS tier so a first tracker returning stale peers cannot hide
+    // fresh peers in the next tier. Embedded UDP (BEP 15) tiers run only when
+    // the HTTPS tiers returned no candidate peers at all; the loop also has a
+    // later UDP fallback if HTTPS candidates turn out to be unusable.
+    let mut_https_peers = false
+    let mut_udp_ran = false
+    for pass in 0..2u64 {
+        if pass == 1u64 && mut_https_peers && event != "completed" && event != "stopped" { break }
+        if pass == 1u64 && event != "completed" && event != "stopped" { mut_udp_ran = true }
+        let mut_pass_break = false
+        for ti in 0..e.ann.tiers.len() {
+            if mut_pass_break { break }
+            let tier = e.ann.tiers[ti].clone()
+            for ui in 0..tier.len() {
+                if ui >= 16 || mut_pass_break { break }
+                let url = tier[ui].clone()
+                let is_u = bloodswarm.tracker.is_udp_url(url.clone())
+                if (pass == 0 && is_u) || (pass == 1 && !is_u) { continue }
+                let r = bloodswarm.tracker.announce(url.clone(), e.info_hash, e.peer_id, downloaded, left, event.clone(), e.allow_http, e.test_mode, e.device.clone(), e.local_ip)
+                if r.ok {
+                    mut_ok = true
+                    e.report.trackers_announced += 1
+                    let iv = if r.interval > 0 { r.interval } else { 1800 }
+                    let secs = if r.min_interval > 0 && iv < r.min_interval { r.min_interval } else { iv }
+                    mut_interval_secs = secs
+                    let line = "${mask_tracker_url(url)}: ok (interval ${secs}s; peers ${r.peers.len()})"
+                    mut_last_ok_line = line.clone()
+                    e.ann.last_ok = true
+                    e.ann.active_tier = ti
+                    push_tracker_line(mut e, line)
+                    for k in 0..r.peers.len() {
+                        if peers.len() < 512 { peers.push(r.peers[k].clone()) }
+                    }
+                    if pass == 0u64 && r.peers.len() > 0 { mut_https_peers = true }
+                    if event == "completed" || event == "stopped" {
+                        mut_pass_break = true
+                    }
+                } else {
+                    e.report.tracker_errors += 1
+                    if mut_err.len() == 0 { mut_err = r.error.clone() }
+                    let line = "${mask_tracker_url(url)}: failed (${one_line(r.error)})"
+                    push_tracker_line(mut e, line)
+                }
             }
         }
-        if mut_ok && event != "completed" { break }
     }
-    if !mut_ok {
+    if mut_udp_ran { e.ann.udp_fallback_done = true }
+    if mut_ok {
+        e.ann.interval_ms = mut_interval_secs * 1000
+        e.ann.next_ms = now + e.ann.interval_ms
+        e.ann.last_status = mut_last_ok_line.clone()
+    } else {
         e.ann.last_ok = false
         e.ann.last_status = if mut_err.len() > 0 { "failed: ${one_line(mut_err)}" } else { "no tracker reachable" }
         let wait_ms = if e.ann.interval_ms > 0 { e.ann.interval_ms } else { 15_000 }
@@ -1336,6 +1403,60 @@ priv fn announce_event(mut e: Engine, event: str, downloaded: u64, left: u64) ->
     e.report.tracker_status = e.ann.last_status.clone()
     e.report.announce_interval_s = e.ann.interval_ms / 1000
     (mut_ok, peers)
+}
+
+priv fn has_udp_tiers(e: Engine) -> bool {
+    for ti in 0..e.ann.tiers.len() {
+        let tier = e.ann.tiers[ti]
+        for ui in 0..tier.len() {
+            if bloodswarm.tracker.is_udp_url(tier[ui].clone()) { return true }
+        }
+    }
+    false
+}
+
+/// One-shot BEP 15 fallback after HTTPS candidates did not connect or deliver
+/// bytes. Only the embedded UDP tracker tiers are announced, through the same
+/// bound tunnel socket path and with uploaded=0, port=0, and no listener.
+priv fn announce_udp_fallback(mut e: Engine, downloaded: u64, left: u64) -> Vec<bloodswarm.tracker.PeerAddr> needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let peers: Vec<bloodswarm.tracker.PeerAddr> = []
+    let mut_last_ok = ""
+    let mut_last_err = ""
+    e.ann.udp_fallback_done = true
+    for ti in 0..e.ann.tiers.len() {
+        let tier = e.ann.tiers[ti].clone()
+        let mut_count: u64 = 0
+        for ui in 0..tier.len() {
+            if mut_count >= 16 { break }
+            let url = tier[ui].clone()
+            if !bloodswarm.tracker.is_udp_url(url.clone()) { continue }
+            mut_count += 1
+            let r = bloodswarm.tracker.announce(url.clone(), e.info_hash, e.peer_id, downloaded, left, "started", false, e.test_mode, e.device.clone(), e.local_ip)
+            if r.ok {
+                e.report.trackers_announced += 1
+                let line = "${mask_tracker_url(url)}: ok (fallback; peers ${r.peers.len()})"
+                mut_last_ok = line.clone()
+                e.ann.last_ok = true
+                push_tracker_line(mut e, line)
+                for k in 0..r.peers.len() {
+                    if peers.len() < 512 { peers.push(r.peers[k].clone()) }
+                }
+            } else {
+                e.report.tracker_errors += 1
+                mut_last_err = r.error.clone()
+                let line = "${mask_tracker_url(url)}: failed (${one_line(r.error)})"
+                push_tracker_line(mut e, line)
+            }
+        }
+    }
+    if mut_last_ok.len() > 0 {
+        e.ann.last_status = mut_last_ok.clone()
+    } else if mut_last_err.len() > 0 {
+        e.ann.last_ok = false
+        e.ann.last_status = "failed: ${one_line(mut_last_err)}"
+    }
+    e.report.tracker_status = e.ann.last_status.clone()
+    peers
 }
 
 priv fn write_progress(mut e: Engine, force: bool) needs { std.sys.Fs, std.sys.Env, bloodswarm.native.NetSys, std.sys.Clock } {
@@ -1379,7 +1500,7 @@ priv fn write_progress(mut e: Engine, force: bool) needs { std.sys.Fs, std.sys.E
     out.push_str("stalled=${if e.stalled { "1" } else { "0" }}\n")
     out.push_str("resumable=${if e.report.resumable { "1" } else { "0" }}\n")
     out.push_str("heartbeat_ms=${now}\n")
-    out.push_str("error=${one_line(if e.protection_err.len() > 0 { "VPN protection lost: ${e.protection_err}" } else { e.fatal.clone() })}\n")
+    out.push_str("error=${one_line(if e.protection_err.len() > 0 { "VPN lost · Downloads paused — ${e.protection_err}" } else { e.fatal.clone() })}\n")
     out.push_str("piece_map=")
     let hex = "0123456789abcdef"
     let hb = std.bytes.of_str(hex)
@@ -1426,6 +1547,8 @@ priv fn run_loop(mut e: Engine) -> bool needs { bloodswarm.native.NetSys, bloods
     e.last_progress_ms = e.start_ms
     e.last_bytes_seen = e.report.downloaded_bytes
     e.last_slow_check_ms = e.start_ms
+    e.route_fd = bloodswarm.policy.route_events_open()
+    defer { bloodswarm.native.close_fd(e.route_fd) }
     let pool = VerifyPool { tasks: Vec.new_linear<VerifyTask>() }
     defer { settle_verify_tasks(mut e, move pool) }
     let needed = e.report.pieces_selected
@@ -1434,7 +1557,11 @@ priv fn run_loop(mut e: Engine) -> bool needs { bloodswarm.native.NetSys, bloods
         let now = bloodswarm.native.now_ms()
         if check_cancel(e) { e.cancelled = true; return false }
         // Revalidate tunnel identity and route policy during the transfer.
-        if now - e.last_policy_check_ms >= 1000 {
+        // Netlink link/address/route/rule events trigger an immediate check;
+        // a one-second periodic check is kept as the fallback.
+        let mut_due = now - e.last_policy_check_ms >= 1000
+        if !mut_due && bloodswarm.policy.route_events_pending(e.route_fd) { mut_due = true }
+        if mut_due {
             e.last_policy_check_ms = now
             let (pok, perr) = bloodswarm.policy.revalidate_tunnel(e.device, e.local_ip, e.tunnel_index)
             if !pok {
@@ -1459,10 +1586,18 @@ priv fn run_loop(mut e: Engine) -> bool needs { bloodswarm.native.NetSys, bloods
         }
         // Periodic tracker re-announce, respecting the interval returned by the tracker.
         if e.ann.tiers.len() > 0 && e.ann.next_ms > 0 && now >= e.ann.next_ms {
-            let left = if e.report.total_download_bytes > e.report.verified_bytes { e.report.total_download_bytes - e.report.verified_bytes } else { 0 }
-            let (tok, tpeers) = announce_event(mut e, "", e.report.verified_bytes, left)
+            let (tok, tpeers) = announce_event(mut e, "", torrent_have_bytes(e), torrent_left_bytes(e))
             let _ = tok
             for i in 0..tpeers.len() { add_candidate(mut e, tpeers[i]) }
+        }
+        // If the HTTPS tiers produced no meaningful received data after 15 s,
+        // try the embedded UDP tiers once behind the same tunnel binding. This
+        // covers stale HTTPS peer lists and connected-but-idle peers while
+        // keeping UDP behind the fallback gate.
+        if !e.ann.udp_fallback_done && has_udp_tiers(e) && now - e.start_ms >= 15_000 && e.report.downloaded_bytes < 2_000_000 {
+            let upeers = announce_udp_fallback(mut e, torrent_have_bytes(e), torrent_left_bytes(e))
+            for i in 0..upeers.len() { add_candidate(mut e, upeers[i]) }
+            write_progress(mut e, true)
         }
         // Recover dropped peers from remaining candidates.
         try_next_candidate(mut e, now)
@@ -1738,15 +1873,18 @@ pub fn download(cfg: Config) -> Report needs { bloodswarm.native.NetSys, bloodsw
     // If every selected piece already verified from the partial files, finalize
     // locally without contacting any peer.
     let mut_already_complete = mut_e.report.pieces_verified == mut_e.report.pieces_selected
+    mut_e.session_began_selected_complete = mut_already_complete
     let mut_started_ok = true
     if mut_already_complete {
-        // Announce completed only after finalizing files.
+        // Selected content was already complete when this session started.
+        // Finalize locally and do not announce started or completed.
     } else {
-        let initial_left = if mut_e.report.total_download_bytes > mut_e.report.verified_bytes { mut_e.report.total_download_bytes - mut_e.report.verified_bytes } else { 0 }
-        let (tr_ok, tr_peers) = announce_event(mut mut_e, "started", mut_e.report.verified_bytes, initial_left)
+        let (tr_ok, tr_peers) = announce_event(mut mut_e, "started", torrent_have_bytes(mut_e), torrent_left_bytes(mut_e))
+        mut_e.announced_started = true
         mut_started_ok = tr_ok
         for i in 0..tr_peers.len() { add_candidate(mut mut_e, tr_peers[i]) }
         if mut_e.candidates.len() == 0 {
+            announce_stopped_if_allowed(mut mut_e)
             mut_e.report.state = STATE_FAILED
             mut_e.report.error = if mut_e.report.tracker_errors > 0 { "tracker announce failed or returned no usable peers on the bound route" } else { "no usable peers for this download" }
             mut_e.report.resumable = true
@@ -1771,13 +1909,14 @@ pub fn download(cfg: Config) -> Report needs { bloodswarm.native.NetSys, bloodsw
                 mut_e.report.state = STATE_PROTECTION_LOST
                 mut_e.report.protection_lost = true
                 mut_e.report.resumable = true
-                mut_e.report.error = "VPN protection lost: ${mut_e.protection_err}; networking stopped. Verified pieces were kept; choose the tunnel again to resume."
+                mut_e.report.error = "VPN lost · Downloads paused — ${mut_e.protection_err}. Verified pieces were kept; validate the tunnel again and resume."
                 finalize_report(mut mut_e, bloodswarm.native.now_ms())
                 write_progress(mut mut_e, true)
                 return mut_e.report
             }
             if mut_e.cancelled {
                 shutdown_peers(mut mut_e)
+                announce_stopped_if_allowed(mut mut_e)
                 mut_e.report.state = STATE_PAUSED
                 mut_e.report.resumable = true
                 mut_e.report.error = "transfer paused; verified pieces kept for resume"
@@ -1787,6 +1926,7 @@ pub fn download(cfg: Config) -> Report needs { bloodswarm.native.NetSys, bloodsw
             }
             if mut_e.stalled {
                 shutdown_peers(mut mut_e)
+                announce_stopped_if_allowed(mut mut_e)
                 let secs = mut_e.inactivity_timeout_ms / 1000
                 mut_e.report.state = STATE_STALLED
                 mut_e.report.stalled = true
@@ -1797,6 +1937,7 @@ pub fn download(cfg: Config) -> Report needs { bloodswarm.native.NetSys, bloodsw
                 return mut_e.report
             }
             shutdown_peers(mut mut_e)
+            announce_stopped_if_allowed(mut mut_e)
             mut_e.report.state = STATE_FAILED
             mut_e.report.error = if mut_e.fatal.len() > 0 { mut_e.fatal.clone() } else { "download failed" }
             mut_e.report.resumable = true
@@ -1810,25 +1951,36 @@ pub fn download(cfg: Config) -> Report needs { bloodswarm.native.NetSys, bloodsw
 
     // Finalize files successfully BEFORE reporting completion.
     if !finalize_staging(mut mut_e) {
+        announce_stopped_if_allowed(mut mut_e)
         mut_e.report.state = STATE_FAILED
         mut_e.report.error = if mut_e.fatal.len() > 0 { mut_e.fatal.clone() } else { "finalize failed" }
         mut_e.report.resumable = false
+        mut_e.report.completed_event_reported = false
         finalize_report(mut mut_e, bloodswarm.native.now_ms())
         write_progress(mut mut_e, true)
         return mut_e.report
     }
     let mut_all_ok = mut_e.report.pieces_verified == mut_e.report.pieces_selected && mut_e.report.files_written == mut_e.report.files_selected
     if mut_all_ok {
-        // Completion announce goes out only after all files are in place.
-        let (comp_ok, _ignored) = announce_event(mut mut_e, "completed", mut_e.report.verified_bytes, 0)
-        mut_e.report.completed_event_reported = comp_ok
         mut_e.report.ok = true
         mut_e.report.state = STATE_COMPLETED
         mut_e.report.error = ""
+        mut_e.report.completed_event_reported = false
+        // event=completed is reserved for a newly finished entire torrent.
+        // Partial selections, failed finalization, and content already complete
+        // at session start must not send completed.
+        if torrent_is_complete(mut_e) && !mut_e.session_began_selected_complete {
+            let (comp_ok, _ignored) = announce_event(mut mut_e, "completed", torrent_have_bytes(mut_e), 0)
+            mut_e.report.completed_event_reported = comp_ok
+        } else if !torrent_is_complete(mut_e) {
+            announce_stopped_if_allowed(mut mut_e)
+        }
     } else {
+        announce_stopped_if_allowed(mut mut_e)
         mut_e.report.ok = false
         mut_e.report.state = STATE_FAILED
         mut_e.report.error = "final verification did not cover every selected piece"
+        mut_e.report.completed_event_reported = false
     }
     mut_e.report.resumable = !mut_e.report.ok
     finalize_report(mut mut_e, bloodswarm.native.now_ms())

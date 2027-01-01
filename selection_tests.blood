@@ -1,0 +1,21 @@
+namespace bloodswarm.selectiontest
+
+test "selection parser accepts compact and comma-separated file lists" {
+    // Compact request form used by isolated harnesses.
+    assert bloodswarm.storage.selection_item("132", 0) == 1u8
+    assert bloodswarm.storage.selection_item("132", 1) == 3u8
+    assert bloodswarm.storage.selection_item("132", 2) == 2u8
+    assert bloodswarm.storage.selection_item("101", 0) == 1u8
+    assert bloodswarm.storage.selection_item("101", 1) == 0u8
+    assert bloodswarm.storage.selection_item("101", 2) == 1u8
+    // Desktop UI request and library form with comma separators.
+    assert bloodswarm.storage.selection_item("2,2,0,3", 0) == 2u8
+    assert bloodswarm.storage.selection_item("2,2,0,3", 1) == 2u8
+    assert bloodswarm.storage.selection_item("2,2,0,3", 2) == 0u8
+    assert bloodswarm.storage.selection_item("2,2,0,3", 3) == 3u8
+    assert bloodswarm.storage.selection_item("2,2,0,3", 4) == 0u8
+    // Missing, empty, and malformed entries stay unselected.
+    assert bloodswarm.storage.selection_item("", 0) == 0u8
+    assert bloodswarm.storage.selection_item("2,", 1) == 0u8
+    assert bloodswarm.storage.selection_item("2,x,3", 1) == 0u8
+}

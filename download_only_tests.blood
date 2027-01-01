@@ -115,4 +115,5 @@ test "policy gate blocks unbound and default-route operation without network use
 test "tracker announce builder always reports uploaded zero" {
     assert contains(bloodswarm.tracker.build_query_tail(1234, 99, "started"), "uploaded=0&")
     assert contains(bloodswarm.tracker.build_query_tail(1234, 0, "completed"), "uploaded=0&")
+    assert contains(bloodswarm.tracker.build_query_tail(1234, 50, "stopped"), "uploaded=0&")
 }

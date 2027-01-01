@@ -71,6 +71,44 @@ pub fn read_text_limited(path: str, max: u64) -> str needs { std.sys.Fs } {
     std.text.from_utf8_lossy(r.view_of())
 }
 
+/// Parse one file-selection value from either the compact form ("132") or the
+/// comma-separated form ("1,3,2") written by the desktop UI. Returns 0..3, or 0
+/// when the value is missing or not a digit.
+pub fn selection_item(s: str, ix: u64) -> u8 {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0 { return 0u8 }
+    let has_comma = false
+    for i in 0..b.len() {
+        if b[i] == ',' { has_comma = true }
+    }
+    if !has_comma {
+        if ix >= b.len() { return 0u8 }
+        let c = b[ix]
+        if c >= '0' && c <= '9' { return c - '0' } else { return 0u8 }
+    }
+    let field: u64 = 0
+    let pos: u64 = 0
+    while pos <= b.len() {
+        if field == ix {
+            if pos >= b.len() { return 0u8 }
+            let c = b[pos]
+            if c >= '0' && c <= '9' { return c - '0' } else { return 0u8 }
+        }
+        let found = false
+        while pos < b.len() {
+            if b[pos] == ',' {
+                pos += 1
+                found = true
+                break
+            }
+            pos += 1
+        }
+        if !found { return 0u8 }
+        field += 1
+    }
+    0u8
+}
+
 pub fn read_bytes_limited(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } {
     let out: Vec<u8> = []
     let r = try { std.sys.Fs.read_regular_bounded(path, max)? } catch { _ => return out }

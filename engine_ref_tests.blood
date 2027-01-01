@@ -92,7 +92,7 @@ test "independent reference seeder download-only harness" {
             let tfiles = t.files.len()
 
             let selected: Vec<bool> = []
-            if mode == "selective" {
+            if mode == "selective" || sel_s.len() > 0 {
                 let pick = if sel_s.len() > 0 { sel_s.clone() } else { "0,2" }
                 selected = selected_from_env(pick, tfiles)
             } else {
@@ -168,7 +168,11 @@ test "independent reference seeder download-only harness" {
                 assert r.piece_msgs_sent == 0
                 assert r.control_bytes_sent > 0
                 assert r.control_msgs_sent > 0
-                assert r.completed_event_reported
+                if mode == "selective" {
+                    assert !r.completed_event_reported
+                } else {
+                    assert r.completed_event_reported
+                }
                 assert !r.resumable
                 assert r.listening_sockets == 0
                 assert r.stopped_cleanly

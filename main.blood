@@ -1,4 +1,4 @@
-/// BloodSwarm — local-first KDE BitTorrent client (Blood Neon 2.0 interface).
+/// BloodSwarm — local-first KDE BitTorrent client (Blood Neon 2.1 interface).
 /// Download-only forever. Network transfers run in detached worker processes;
 /// the UI polls atomic progress files and never blocks on network I/O.
 namespace bloodswarm
@@ -11,8 +11,8 @@ pub enum Msg {
     PauseAll, PauseSelected, ResumeSelected, StopSelected, RestartSelected,
     RemoveSelected, RequestDeleteFiles, ConfirmDeleteFiles, CancelDeleteFiles,
     RecheckSelected, SelectFile(u64),
-    SelectPiece(u64), LocateFile, AddTorrent, MagnetChanged(str), ReviewMagnet,
-    ConfirmMagnet, CancelMagnet, ClearHistory,
+    SelectPiece(u64), PieceStep(i64), LocateFile, AddTorrent, MagnetChanged(str), TrackerChanged(str), ReviewMagnet,
+    ConfirmMagnet, CancelMagnet, ToggleConfirmPublic, ConfirmPublicSelected, FindPeersSelected, ClearHistory,
     SearchChanged(str), SetFilter(u8), CycleSort, ToggleSortDir,
     ToggleFile(u64), CycleFilePriority(u64), CycleTag, MoveJobUp, MoveJobDown,
     ChooseDestination, ChooseJobDestination, OpenFolder,
@@ -83,6 +83,12 @@ pub struct Job {
     pub metadata_size: u64 = 0,
     pub metadata_got: u64 = 0,
     pub metadata_done: bool = false,
+    // Canonical supplied identities and per-job hash discovery state.
+    pub hash_v1: str = "",
+    pub hash_v2: str = "",
+    pub request_trackers: Vec<str> = [],
+    pub public_confirmed: bool = false,
+    pub discovery_requested: bool = false,
 }
 
 pub struct State {
@@ -96,6 +102,11 @@ pub struct State {
     pub route_local_ip: str = "",
     pub route_reason: str = "No permitted route. Choose a VPN tunnel or run the local test.",
     pub route_changed: str = "App started offline. No network activity.",
+    pub vpn_protocol: str = "none",
+    pub vpn_routing: str = "unverified",
+    pub vpn_kill: str = "unverified",
+    pub vpn_dns: str = "unverified",
+    pub vpn_last_ok: str = "never",
     pub interfaces: Vec<str> = [],
     pub magnet_field: ui.TextField = ui.TextField {},
     pub magnet_input: str = "",
@@ -104,6 +115,13 @@ pub struct State {
     pub pending_trackers: Vec<str> = [],
     pub pending_peer_hints: u64 = 0,
     pub pending_magnet_uri: str = "",
+    pub tracker_field: ui.TextField = ui.TextField {},
+    pub tracker_input: str = "",
+    pub pending_hash_v1: str = "",
+    pub pending_hash_v2: str = "",
+    pub pending_is_bare: bool = false,
+    pub pending_confirm_public: bool = false,
+    pub pending_request_trackers: Vec<str> = [],
     pub settings: bloodswarm.storage.Settings = bloodswarm.storage.Settings {},
     pub import_msg: str = "",
     pub tested: bool = false,
@@ -116,11 +134,14 @@ pub struct State {
     pub history: Vec<u64> = [],
     pub anim_tick: u64 = 0,
     pub ticking: bool = false,
+    pub route_event_fd: i32 = -1,
+    pub last_route_check_ms: u64 = 0,
     pub avail_bytes: u64 = 0,
     pub avail_path: str = "",
 }
 
 priv fn magnet_msg(move ch: ui.FieldChange) -> Msg { .MagnetChanged(ch.text.clone()) }
+priv fn tracker_msg(move ch: ui.FieldChange) -> Msg { .TrackerChanged(ch.text.clone()) }
 priv fn search_msg(move ch: ui.FieldChange) -> Msg { .SearchChanged(ch.text.clone()) }
 
 fn state_word(j: Job) -> str {
@@ -137,7 +158,7 @@ fn state_word(j: Job) -> str {
         }
         6 => "Downloading",
         7 => "Stalled (progress kept)",
-        8 => "Protection lost",
+        8 => "VPN lost · Downloads paused",
         9 => "Failed (progress kept)",
         _ => "Ready",
     }
@@ -247,6 +268,84 @@ fn sort_label(m: u8) -> str {
 
 fn priority_word(p: u8) -> str {
     if p >= 3 { "High" } else if p == 1 { "Low" } else { "Normal" }
+}
+
+fn aggregate_tile(j: Job, pfirst: u64, plast: u64) -> u8 {
+    if j.kind == 1 && j.state == 2 { return 1u8 }
+    if j.piece_map.len() != j.pieces || pfirst >= j.piece_map.len() { return 3u8 }
+    let end = if plast > j.piece_map.len() { j.piece_map.len() } else { plast }
+    if end <= pfirst { return 3u8 }
+    let mut_seen_verified = false
+    let mut_seen_pending = false
+    let mut_seen_skip = false
+    for p in pfirst..end {
+        let st = j.piece_map[p]
+        if st == 1 { mut_seen_verified = true }
+        else if st == 0 { mut_seen_skip = true }
+        else { mut_seen_pending = true }
+    }
+    if mut_seen_pending && (mut_seen_verified || mut_seen_skip) { return 4u8 }
+    if mut_seen_verified && mut_seen_skip && !mut_seen_pending { return 4u8 }
+    if mut_seen_verified && !mut_seen_pending && !mut_seen_skip { return 1u8 }
+    if mut_seen_skip && !mut_seen_verified && !mut_seen_pending { return 0u8 }
+    2u8
+}
+
+fn piece_state_text(j: Job, sp: u64) -> str {
+    if j.kind == 1 && j.state == 2 { return "Verified by the local test" }
+    if j.piece_map.len() != j.pieces || sp >= j.piece_map.len() { return "Verification state unavailable" }
+    if j.piece_map[sp] == 1 { return "Verified against metadata hashes" }
+    if j.piece_map[sp] == 0 { return "Not selected" }
+    "Not yet verified"
+}
+
+/// Validate the remembered tunnel interface live. The stored preference is
+/// reused; a previous validation result is never trusted. Returns true only
+/// when the live check passes. No other interface is ever selected.
+priv fn validate_saved_tunnel(mut s: State) -> bool needs { std.sys.Process, std.sys.Fs, bloodswarm.native.NetSys } {
+    let dev = if s.settings.selected_interface.len() > 0 { s.settings.selected_interface.clone() } else { s.route_device.clone() }
+    if dev.len() == 0 {
+        s.route = 0
+        s.route_device = ""
+        s.route_local_ip = ""
+        s.route_reason = "Offline. No tunnel selected. No network activity."
+        return false
+    }
+    s.route_device = dev.clone()
+    let vres = bloodswarm.policy.validate_tunnel(dev.clone(), "")
+    if vres.0 {
+        s.route = 2
+        s.route_local_ip = bloodswarm.policy.ipv4_text(vres.1)
+        s.route_changed = "Live tunnel validation passed: ${dev}"
+        s.route_reason = "Tunnel validated: genuine ${bloodswarm.policy.interface_kind(dev.clone())} with effective full-tunnel routing."
+        s.import_msg = "Tunnel validated: ${dev} (${s.route_local_ip})."
+        return true
+    }
+    s.route = 1
+    s.route_local_ip = ""
+    s.route_changed = "Live tunnel validation failed: ${dev}"
+    s.route_reason = "VPN lost · Downloads paused — ${vres.2}"
+    s.import_msg = "VPN lost · Downloads paused"
+    false
+}
+
+fn refresh_vpn_status(mut s: State) needs { std.sys.Process, std.sys.Fs, bloodswarm.native.NetSys, std.sys.Clock } {
+    if s.route_device.len() == 0 {
+        s.vpn_protocol = "none"
+        s.vpn_routing = if s.route == 3 { "unverified" } else { "blocked" }
+        s.vpn_kill = if s.route == 3 { "unverified" } else { "blocked" }
+        s.vpn_dns = if s.route == 3 { "unverified" } else { "blocked" }
+        return
+    }
+    let st = bloodswarm.policy.inspect_tunnel(s.route_device.clone())
+    let routing = st.routing.clone()
+    s.vpn_protocol = st.protocol
+    s.vpn_routing = routing.clone()
+    s.vpn_kill = st.kill_switch
+    s.vpn_dns = st.dns
+    if routing == "verified" {
+        s.vpn_last_ok = "validated ${s.route_device} (${s.route_local_ip})"
+    }
 }
 
 fn vpn_text(s: State) -> str {
@@ -624,9 +723,12 @@ priv fn job_from_torrent(t: bloodswarm.metainfo.Torrent, persist_id: str) -> Job
         is_private: t.is_private, has_v1: t.has_v1, has_v2: t.has_v2,
         download_total_bytes: t.total_length }
     if t.has_v1 {
-        j.info_hash = bloodswarm.metainfo.to_hex(t.info_hash_v1[0..20])
-    } else {
-        j.info_hash = bloodswarm.metainfo.to_hex(t.info_hash_v2[0..20])
+        j.hash_v1 = bloodswarm.metainfo.to_hex(t.info_hash_v1[0..20])
+        j.info_hash = j.hash_v1.clone()
+    }
+    if t.has_v2 {
+        j.hash_v2 = bloodswarm.metainfo.to_hex(t.info_hash_v2[0..32])
+        if !t.has_v1 { j.info_hash = j.hash_v2.clone() }
     }
     for i in 0..t.files.len() {
         if !t.files[i].is_pad {
@@ -750,15 +852,11 @@ priv fn restore_library(mut s: State) needs { std.sys.Env, std.sys.Fs, bloodswar
                             if d.len() > 0 && !has_newline(d.clone()) { j.dest = d }
                         }
                         if fields.len() >= 5 {
-                            let mut_fi: u64 = 0
+                            let pstr = fields[4].clone()
                             for fi in 0..j.files.len() {
-                                let d = fields[4].byte(fi)
-                                if d >= '0' && d <= '9' {
-                                    let v = d - '0'
-                                    if v == 0 { j.files[fi].selected = false; j.files[fi].priority = 2u8 }
-                                    else { j.files[fi].selected = true; j.files[fi].priority = if v > 3 { 3u8 } else { v } }
-                                }
-                                mut_fi += 1
+                                let v = bloodswarm.storage.selection_item(pstr.clone(), fi)
+                                if v == 0 { j.files[fi].selected = false; j.files[fi].priority = 2u8 }
+                                else { j.files[fi].selected = true; j.files[fi].priority = if v > 3 { 3u8 } else { v } }
                             }
                         }
                         if pv == "2" {
@@ -820,9 +918,23 @@ priv fn launch_worker(mut s: State, ix: u64) needs { std.sys.Process, std.sys.En
     let j = s.jobs[ix].clone()
     if j.local || j.worker_pid != 0 { return }
     if s.route != 2 {
+        // Fresh live validation of the remembered tunnel on this explicit start.
+        if !validate_saved_tunnel(mut s) {
+            s.jobs[ix].state = 3
+            s.jobs[ix].detail = "VPN lost · Downloads paused — no bound tunnel route. ${s.route_reason}"
+            s.import_msg = "VPN lost · Downloads paused"
+            return
+        }
+    }
+    let fresh = bloodswarm.policy.validate_tunnel(s.route_device.clone(), s.route_local_ip.clone())
+    if !fresh.0 {
+        s.route = 1
+        s.route_local_ip = ""
+        s.route_changed = "Live tunnel validation failed before worker start"
+        s.route_reason = "VPN lost · Downloads paused — ${fresh.2}"
         s.jobs[ix].state = 3
-        s.jobs[ix].detail = "Blocked: no bound tunnel route. Choose a tunnel in Choose VPN."
-        s.import_msg = "Download blocked: no permitted tunnel route."
+        s.jobs[ix].detail = "VPN lost · Downloads paused — ${fresh.2}"
+        s.import_msg = "VPN lost · Downloads paused"
         return
     }
     let maxc: u64 = if s.settings.max_concurrent >= 1 && s.settings.max_concurrent <= 4 { s.settings.max_concurrent } else { 2 }
@@ -856,6 +968,18 @@ priv fn launch_worker(mut s: State, ix: u64) needs { std.sys.Process, std.sys.En
         req.push_str("mode=metadata\n")
         req.push_str("magnet=${j.magnet_uri}\n")
         req.push_str("dest=${j.dest}\n")
+        // Optional user-supplied trackers (stored raw for the request; shown masked).
+        for ti in 0..j.request_trackers.len() {
+            if j.request_trackers[ti].len() > 0 && j.request_trackers[ti].len() <= 1024 && !has_newline(j.request_trackers[ti].clone()) {
+                req.push_str("tracker=${j.request_trackers[ti]}\n")
+            }
+        }
+        // Public DHT discovery: explicit per-job action + bare-hash public confirmation,
+        // trackerless job, never for private torrents, off by default.
+        if j.discovery_requested && j.public_confirmed && j.trackers.len() == 0 && !j.is_private {
+            req.push_str("discovery=1\n")
+            req.push_str("public_confirmed=1\n")
+        }
     } else {
         let mode = if j.rechecking { "recheck" } else { "download" }
         req.push_str("mode=${mode}\n")
@@ -1021,6 +1145,10 @@ priv fn convert_metadata_job(mut s: State, ix: u64) needs { std.sys.Env, std.sys
     s.jobs[ix].is_private = conv.is_private
     s.jobs[ix].has_v1 = conv.has_v1
     s.jobs[ix].has_v2 = conv.has_v2
+    s.jobs[ix].hash_v1 = conv.hash_v1.clone()
+    s.jobs[ix].hash_v2 = conv.hash_v2.clone()
+    s.jobs[ix].discovery_requested = false
+    s.jobs[ix].request_trackers = []
     s.jobs[ix].download_total_bytes = conv.download_total_bytes
     s.jobs[ix].verified = 0
     s.jobs[ix].verified_bytes = 0
@@ -1209,7 +1337,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                 // Toolbar
                 v.row("toolbar", ui.Box { w: .Fill, gap: 8.0, align: ui.Align.Center }, { mut v =>
                     v.button_styled("tb-add", "Add .torrent", st_btn_primary, .AddTorrent)
-                    v.button_styled("tb-magnet", "Paste magnet", st_btn, .Open(.Magnet))
+                    v.button_styled("tb-magnet", "Add hash or magnet", st_btn, .Open(.Magnet))
                     v.button_styled("tb-test", "Run local test", st_btn, .RunTest(false))
                     v.button_styled("tb-pause", "Pause all", st_btn, .PauseAll)
                     v.button_styled("tb-back", "Back to library", st_btn, .Back)
@@ -1228,7 +1356,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                 }
                 if s.route == 1 || (s.jobs.len() > 0 && s.route != 2 && s.route != 3 && active_jobs(s) > 0) {
                     v.row("netwarn", ui.Box { w: .Fill, style: st_card, gap: 10.0, align: ui.Align.Center }, { mut v =>
-                        v.text("nw-title", "NETWORK INTERRUPTED / PROTECTION BLOCKED", st_crimson)
+                        v.text("nw-title", "VPN lost · Downloads paused", st_crimson)
                         v.text("nw-body", "No traffic is permitted. Verified progress is kept. Choose and validate your VPN tunnel again, then resume explicitly.", st_amber)
                         v.button_styled("nw-vpn", "Choose VPN tunnel", st_btn_primary, .Open(.Vpn))
                     })
@@ -1265,6 +1393,13 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                             v.button_styled("vpn-back", "Back", st_btn, .Back)
                         })
                         v.text("vpn-res", s.route_reason, if s.route == 1 { st_amber } else if s.route == 2 { st_mint } else { st_muted })
+                        v.text("vpn-st-if", "VPN interface: ${if s.route_device.len() > 0 { s.route_device } else { "none" }}", st_text)
+                        v.text("vpn-st-pr", "VPN protocol: ${s.vpn_protocol}", st_text)
+                        v.text("vpn-st-rt", "Routing validation: ${s.vpn_routing}", if s.vpn_routing == "verified" { st_mint } else if s.vpn_routing == "blocked" { st_amber } else { st_muted })
+                        v.text("vpn-st-ks", "Kill-switch status: ${s.vpn_kill}", if s.vpn_kill == "verified" { st_mint } else if s.vpn_kill == "blocked" { st_amber } else { st_muted })
+                        v.text("vpn-st-dns", "DNS protection status: ${s.vpn_dns}", if s.vpn_dns == "verified" { st_mint } else if s.vpn_dns == "blocked" { st_amber } else { st_muted })
+                        v.text("vpn-st-up", "File payload uploaded: ${payload_sent_total(s)} B", st_mint)
+                        v.text("vpn-st-ok", "Last successful validation: ${s.vpn_last_ok}", st_muted)
                     })
                 } else if s.screen == .Settings {
                     v.col("setpage", ui.Box { w: .Fill, h: .Fill, gap: 9.0, style: st_card }, { mut v =>
@@ -1300,14 +1435,14 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                         v.text("pv-1", "Peers and trackers can see the address you connect from. A VPN can change that address. It cannot guarantee anonymity.", st_text)
                         v.text("pv-2", "• Network activity is explicit and user-initiated. Startup is offline. Background workers run only for user-started jobs.", st_text)
                         v.text("pv-3", "• Sockets bind to the validated tunnel interface before use; runtime revalidation stops traffic immediately on tunnel loss or replacement. No default-route fallback.", st_text)
-                        v.text("pv-4", "• HTTPS trackers only in production. HTTP is allowed only in the isolated test harness; UDP trackers, DHT, PEX, LSD and web seeds are off.", st_text)
+                        v.text("pv-4", "• Production trackers use HTTPS or BEP 15 UDP. HTTP is allowed only in the isolated test harness. PEX, LSD and web seeds stay off. Public DHT is outbound-only, opt-in, and off by default.", st_text)
                         v.text("pv-5", "• No telemetry, ads, remote APIs, crash uploads or automatic updates. Trackers are shown with query secrets masked.", st_text)
                         v.text("pv-10", "• Download-only at protocol layer: no PIECE, HAVE, BITFIELD or file-serving message is sent in any mode. Incoming peer requests are refused and counted.", st_text)
                         v.text("pv-11", "• BEP 10/BEP 9 metadata retrieval is narrow: only extension handshake + ut_metadata request are sent. Incoming metadata requests from peers are refused and never answered. Metadata is never served.", st_text)
                         v.text("pv-12", "• Zero file uploads do not make downloads anonymous or untraceable. Peers and trackers still see the address you connect from.", st_amber)
-                        v.text("pv-disc", "Discovery preferences (stored separately; default OFF). This build contains no DHT, PEX, LSD or UPnP implementation, so no discovery traffic occurs in either state.", st_muted)
+                        v.text("pv-disc", "Discovery preferences are stored separately and default OFF. Public DHT runs only after an explicit per-job action on a confirmed public bare hash. PEX, LSD and UPnP remain unimplemented and produce no traffic.", st_muted)
                         v.row("pv-discrow1", ui.Box { gap: 8.0 }, { mut v =>
-                            v.button_styled("pv-dht", "DHT: ${if s.settings.discovery_dht { "ON (unavailable)" } else { "OFF" }}", if s.settings.discovery_dht { st_btn_sel } else { st_btn }, .ToggleDiscovery(0))
+                            v.button_styled("pv-dht", "DHT: ${if s.settings.discovery_dht { "ON (opt-in)" } else { "OFF" }}", if s.settings.discovery_dht { st_btn_sel } else { st_btn }, .ToggleDiscovery(0))
                             v.button_styled("pv-pex", "PEX: ${if s.settings.discovery_pex { "ON (unavailable)" } else { "OFF" }}", if s.settings.discovery_pex { st_btn_sel } else { st_btn }, .ToggleDiscovery(1))
                         })
                         v.row("pv-discrow2", ui.Box { gap: 8.0 }, { mut v =>
@@ -1321,12 +1456,15 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                     })
                 } else if s.screen == .Magnet || s.screen == .MagnetReview {
                     v.col("magpage", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: st_card }, { mut v =>
-                        v.text("mag-title", "Magnet link — BEP 9/10 metadata retrieval", st_title)
+                        v.text("mag-title", "Add hash or magnet — BEP 9/10 metadata retrieval", st_title)
                         if s.screen == .Magnet {
-                            v.text("mag-note", "Paste a magnet link. Nothing is fetched here. On Start, a background worker uses only the bound tunnel: BEP 10 handshake + ut_metadata requests are sent to fetch and verify metadata. Metadata is never served to other peers.", st_text)
-                            v.text_field("magnet-field", "Magnet link", s.magnet_field.clone(), ui.FieldSpec { style: st_field }, magnet_msg)
+                            v.text("mag-note", "Paste a magnet link or a bare info hash: v1 40-character hex or 32-character Base32; v2 64-character SHA-256 hex or 1220-prefixed hex multihash; btih, btmh and hybrid magnets. Whitespace and hex case are normalized; conflicting identifiers are rejected. Nothing is fetched here. On Start, a background worker uses only the bound tunnel: BEP 10 handshake + ut_metadata requests fetch and verify metadata. Metadata is never served to other peers.", st_text)
+                            v.text("mag-explain", "An info hash identifies the torrent metadata. It is not a checksum of the downloaded files. File integrity is verified against the piece hashes inside the metadata.", st_mint)
+                            v.text_field("magnet-field", "Magnet link or info hash", s.magnet_field.clone(), ui.FieldSpec { style: st_field }, magnet_msg)
+                            v.text_field("tracker-field", "Optional trackers (https:// or udp://, comma or space separated; plaintext HTTP disabled)", s.tracker_field.clone(), ui.FieldSpec { style: st_field }, tracker_msg)
+                            v.text("mag-dest", "Destination preview: ${display_path(s.settings.destination)}  ·  metadata jobs use the same shared download queue and file picker after verification.", st_mono)
                             v.row("mag-btns", ui.Box { gap: 8.0 }, { mut v =>
-                                v.button_styled("mag-review", "Review link", st_btn_primary, .ReviewMagnet)
+                                v.button_styled("mag-review", "Review", st_btn_primary, .ReviewMagnet)
                                 v.button_styled("mag-cancel", "Back", st_btn, .CancelMagnet)
                             })
                         } else {
@@ -1334,9 +1472,16 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                             v.text("mag-hash", "Identifiers: ${s.pending_hash}", st_mono)
                             v.text("mag-tr", "Trackers proposed: ${s.pending_trackers.len()}  ·  direct peer hints (x.pe): ${s.pending_peer_hints}", st_text)
                             for i in 0..s.pending_trackers.len() { v.text("mag-tr-${i}", "  ${s.pending_trackers[i]}", st_mono) }
+                            v.text("mag-dest2", "Destination preview: ${display_path(s.settings.destination)}  ·  queue: shared library queue.", st_mono)
+                            if s.pending_is_bare {
+                                v.text("mag-disc", "Trackerless public hash: public discovery is off by default. After adding, the per-job 'Find public peers via VPN' action uses outbound-only BEP 5 get_peers with BEP 43 read-only behavior. It discloses the lookup and your IP address to other DHT nodes. No announcing, no query serving, no public hash websites.", st_amber)
+                                v.button_styled("mag-confirm-public", if s.pending_confirm_public { "Public bare hash confirmed ✓ (click to undo)" } else { "Confirm this bare hash is public" }, if s.pending_confirm_public { st_btn_sel } else { st_btn }, .ToggleConfirmPublic)
+                            } else {
+                                v.text("mag-disc", "Supplied trackers are preserved. Embedded HTTPS is tried first; UDP is used when HTTPS yields no usable peers and the UDP path is tested. Public DHT discovery is not used for this job.", st_text)
+                            }
                             v.text("mag-warn", "After adding, select files and start the metadata fetch on a bound tunnel. Pure BitTorrent v2 and hybrid .torrent files download directly; v2 piece verification requires piece layers from the .torrent file.", st_amber)
                             v.row("mag-btns2", ui.Box { gap: 8.0 }, { mut v =>
-                                v.button_styled("mag-confirm", "Add magnet entry", st_btn_primary, .ConfirmMagnet)
+                                v.button_styled("mag-confirm", "Add entry", st_btn_primary, .ConfirmMagnet)
                                 v.button_styled("mag-back2", "Cancel", st_btn, .CancelMagnet)
                             })
                         }
@@ -1351,7 +1496,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                             v.text("ob-l2", "You are offline. No torrent, tracker or peer is contacted until you choose a tunnel route and start something yourself.", st_muted)
                             v.row("ob-actions", ui.Box { gap: 8.0 }, { mut v =>
                                 v.button_styled("ob-add", "Add torrent", st_btn_primary, .AddTorrent)
-                                v.button_styled("ob-mag", "Paste magnet", st_btn, .Open(.Magnet))
+                                v.button_styled("ob-mag", "Add hash or magnet", st_btn, .Open(.Magnet))
                                 v.button_styled("ob-vpn", "Choose VPN", st_btn, .Open(.Vpn))
                                 v.button_styled("ob-test", "Run local test", st_btn, .RunTest(false))
                             })
@@ -1576,8 +1721,14 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                                                     } else if j.state == 4 {
                                                         v.button_styled("ov-stop3", "Cancel queue", st_btn, .StopSelected)
                                                     }
-                                                    if !active && j.state != 2 && j.state != 4 {
+                                                    if !active && j.state != 4 {
                                                         v.button_styled("ov-recheck", "Force recheck", st_btn, .RecheckSelected)
+                                                    }
+                                                    if j.kind == 2 && j.trackers.len() == 0 && !j.is_private {
+                                                        v.button_styled("ov-pubconf", if j.public_confirmed { "Public hash confirmed ✓" } else { "Confirm bare hash is public" }, if j.public_confirmed { st_btn_sel } else { st_btn }, .ConfirmPublicSelected)
+                                                        if !active {
+                                                            v.button_styled("ov-findpeers", "Find public peers via VPN", st_btn, .FindPeersSelected)
+                                                        }
                                                     }
                                                 })
                                                 v.row("ov-b2", ui.Box { gap: 6.0, align: ui.Align.Center }, { mut v =>
@@ -1646,10 +1797,16 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                                 } else if s.tab == 2 {
                                     // Pulse: interactive piece map
                                     v.col("pulse", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, { mut v =>
-                                        v.text("pl-legend", "Pulse piece map — mint = verified, dark = not verified/unselected, crimson with ivory frame = selected. Click a tile to inspect.", st_mono)
+                                        v.text("pl-legend", "Pulse piece map — mint = verified, dark = not verified/unselected, amber = mixed aggregate, grey = progress unavailable. Click a tile or use arrow keys.", st_mono)
+                                        v.key(ui.KeyIn.Left, ui.Mods {}, .PieceStep(-1))
+                                        v.key(ui.KeyIn.Right, ui.Mods {}, .PieceStep(1))
+                                        v.key(ui.KeyIn.Up, ui.Mods {}, .PieceStep(-32))
+                                        v.key(ui.KeyIn.Down, ui.Mods {}, .PieceStep(32))
                                         let pcount = j.pieces
                                         if pcount == 0 {
                                             v.text("pl-none", "No piece map yet: metadata is not available for this entry.", st_muted)
+                                        } else if j.piece_map.len() != pcount && j.kind != 1 {
+                                            v.text("pl-missing", "Piece progress is unavailable for this entry. BloodSwarm does not invent missing verification state.", st_amber)
                                         } else {
                                             let max_tiles: u64 = 768
                                             let tiles = if pcount <= max_tiles { pcount } else { max_tiles }
@@ -1662,12 +1819,11 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                                                             let tix = r * cols + cix
                                                             if tix < tiles {
                                                                 let pfirst = if pcount <= max_tiles { tix } else { tix * pcount / tiles }
-                                                                let pstate: u8 = if j.piece_map.len() == pcount { j.piece_map[pfirst] } else if pfirst < j.verified { 1u8 } else { 2u8 }
-                                                                let verified = pstate == 1 || (j.kind == 1 && j.state == 2)
-                                                                let chosen = j.selected_piece == pfirst.to_i64()
-                                                                let pst = v.style(ui.Style { bg: .Some(if chosen { c_crimson } else if verified { c_mint } else if pstate == 0 { c_panel2 } else { c_bg }), border_w: 1.0, border: .Some(if chosen { c_ivory } else { c_edge }), radius: 2.0 })
-                                                                v.rect("pc-${tix}", ui.Box { w: .Fixed { pt: 13.0 }, h: .Fixed { pt: 13.0 }, style: pst })
-                                                                v.on_click(.SelectPiece(pfirst))
+                                                                let plast = if pcount <= max_tiles { tix + 1 } else { (tix + 1) * pcount / tiles }
+                                                                let pstate = aggregate_tile(j, pfirst, plast)
+                                                                let chosen = j.selected_piece >= 0 && j.selected_piece.to_u64() >= pfirst && j.selected_piece.to_u64() < plast
+                                                                let pst = v.style(ui.Style { bg: .Some(if chosen { c_crimson } else if pstate == 1 { c_mint } else if pstate == 4 { c_amber } else if pstate == 0 { c_panel2 } else { c_bg }), border_w: 1.0, border: .Some(if chosen { c_ivory } else { c_edge }), radius: 2.0 })
+                                                                v.button_box("pc-${tix}", "", ui.Sizing.fixed(16.0), ui.Sizing.fixed(16.0), pst, .SelectPiece(pfirst))
                                                             }
                                                         }
                                                     })
@@ -1682,7 +1838,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                                                 let plen = j.piece_length
                                                 let start = sp * plen
                                                 let end = if start + plen <= j.size { start + plen } else { j.size }
-                                                let vtxt = if j.piece_map.len() == pcount && sp < j.piece_map.len() && j.piece_map[sp] == 1 { "Verified against metadata hashes" } else if sp < j.verified && j.piece_map.len() == 0 { "Verified" } else if j.piece_map.len() == pcount && sp < j.piece_map.len() && j.piece_map[sp] == 0 { "Not selected" } else { "Not yet verified" }
+                                                let vtxt = piece_state_text(j, sp)
                                                 v.row("pl-det", ui.Box { gap: 10.0, align: ui.Align.Center }, { mut v =>
                                                     v.text("pl-dtx", "Piece ${sp}  ·  bytes ${start}–${end} (${end - start} bytes)  ·  ${vtxt}", st_text)
                                                     v.button_styled("pl-locate", "Locate file", st_btn, .LocateFile)
@@ -1720,7 +1876,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                                                 for i in 0..j.tracker_lines.len() { v.text("trk-log-${i}", "  ${j.tracker_lines[i]}", st_mono) }
                                             }
                                         })
-                                        v.text("trk-note", "HTTPS trackers are required in production. HTTP is allowed only in the isolated test harness. UDP trackers, DHT, PEX, LSD and web seeds are disabled. Announces always report uploaded=0 and respect returned intervals; tiers fail over in order.", st_muted)
+                                        v.text("trk-note", "Production trackers use HTTPS or BEP 15 UDP. HTTP is allowed only in the isolated test harness. PEX, LSD and web seeds stay disabled. Announces always report uploaded=0 and port=0, respect returned intervals, and fail over by tier.", st_muted)
                                     })
                                 } else {
                                     v.col("jp", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, { mut v =>
@@ -1730,7 +1886,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
                                         v.text("jp-3", "Trackers: ${j.trackers.len()} configured, masked in this panel. Passkeys are never shown or stored in logs.", st_muted)
                                         v.text("jp-4", "Uploads: permanently disabled (no engine upload path)  ·  Seeding: never  ·  Session-only: ${if s.settings.session_only { "on" } else { "off" }}", st_muted)
                                         v.text("jp-5", "Worker progress files contain masked tracker lines and no peer addresses, full magnets or passkeys. Magnet URIs stay in memory only.", st_muted)
-                                        v.text("jp-6", "Discovery: DHT/PEX/LSD/UPnP are not implemented and produce no traffic in this build.", st_muted)
+                                        v.text("jp-6", "Discovery: public DHT is outbound-only and opt-in for a confirmed public bare hash. PEX, LSD and UPnP are not implemented and produce no traffic.", st_muted)
                                         v.text("jp-7", "Zero file uploads do not make a download anonymous or untraceable. Peers and trackers still see the address you connect from.", st_amber)
                                     })
                                 }
@@ -1760,7 +1916,7 @@ priv fn schedule_tick(mut s: State, mut cmds: ui.Cmds<Msg>) {
         }
     }
     let _ = need
-    if mut_pending && !s.ticking {
+    if (mut_pending || s.route == 2) && !s.ticking {
         s.ticking = true
         cmds.after(std.time.millis(250), .Tick)
     }
@@ -1926,11 +2082,11 @@ priv fn poll_jobs(mut s: State) needs { std.sys.Process, std.sys.Env, std.sys.Fs
                 s.jobs[i].state = 8
                 s.jobs[i].speed_bps = 0
                 s.jobs[i].sources_active = 0
-                s.jobs[i].detail = "${if err.len() > 0 { err } else { "VPN protection lost; networking stopped" }}"
+                s.jobs[i].detail = "${if err.len() > 0 { err } else { "VPN lost · Downloads paused" }}"
                 s.route = 1
                 s.route_changed = "VPN protection lost during active transfer"
-                s.route_reason = "${if err.len() > 0 { err } else { "VPN protection lost" }}. Verified progress was kept. Choose and validate the tunnel again to resume."
-                s.import_msg = "VPN protection lost. Networking stopped; progress kept."
+                s.route_reason = if err.len() > 0 { "VPN lost · Downloads paused — ${err}. Verified progress was kept. Validate the tunnel again and resume explicitly." } else { "VPN lost · Downloads paused. Verified progress was kept. Validate the tunnel again and resume explicitly." }
+                s.import_msg = "VPN lost · Downloads paused"
                 mut_dirty = true
             } else {
                 s.jobs[i].state = 3
@@ -2029,15 +2185,17 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Proce
                 if vres.0 {
                     s.route = 2
                     s.route_local_ip = bloodswarm.policy.ipv4_text(vres.1)
-                    s.route_reason = vres.2
+                    s.route_reason = "Tunnel validated: genuine ${bloodswarm.policy.interface_kind(name)} with effective full-tunnel routing."
                     s.settings.selected_interface = name.clone()
                     let _ = bloodswarm.storage.save_settings(s.settings)
                     s.import_msg = "Tunnel validated: ${name} (${s.route_local_ip})."
+                    refresh_vpn_status(mut s)
                 } else {
                     s.route = 1
                     s.route_local_ip = ""
                     s.route_reason = vres.2
                     s.import_msg = "Tunnel refused: ${name}."
+                    refresh_vpn_status(mut s)
                 }
             }
         }
@@ -2048,6 +2206,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Proce
             s.route_changed = "User chose to stay offline"
             s.route_reason = "Offline. No network activity. Choose a VPN tunnel or run the local test."
             s.settings.selected_interface = ""
+            refresh_vpn_status(mut s)
             let _ = bloodswarm.storage.save_settings(s.settings)
         }
         .ToggleSession => {
@@ -2103,6 +2262,22 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Proce
                 else if s.jobs[ix].state == 2 { s.import_msg = "Completed entry. Use Force recheck to verify files, or remove it." }
                 else if s.jobs[ix].worker_pid != 0 { s.import_msg = "Transfer is already active in a background worker." }
                 else {
+                    // Explicit Resume: run a fresh live tunnel validation first.
+                    if s.route != 2 || s.route_device.len() == 0 {
+                        if !validate_saved_tunnel(mut s) { return }
+                        refresh_vpn_status(mut s)
+                    } else {
+                        let vres = bloodswarm.policy.validate_tunnel(s.route_device.clone(), s.route_local_ip.clone())
+                        if !vres.0 {
+                            s.route = 1
+                            s.route_local_ip = ""
+                            s.route_changed = "Live tunnel validation failed on Resume"
+                            s.route_reason = "VPN lost · Downloads paused — ${vres.2}"
+                            s.import_msg = "VPN lost · Downloads paused"
+                            refresh_vpn_status(mut s)
+                            return
+                        }
+                    }
                     s.jobs[ix].rechecking = false
                     launch_worker(mut s, ix)
                 }
@@ -2280,6 +2455,22 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Proce
         .SelectPiece(p) => {
             if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
                 s.jobs[s.selected.to_u64()].selected_piece = p.to_i64()
+                s.inspector_open = true
+                s.tab = 2
+            }
+        }
+        .PieceStep(delta) => {
+            if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
+                let ix = s.selected.to_u64()
+                let n = s.jobs[ix].pieces
+                if n > 0 {
+                    let cur = if s.jobs[ix].selected_piece < 0 { 0i64 } else { s.jobs[ix].selected_piece }
+                    let next = cur + delta
+                    let clamped = if next < 0 { 0i64 } else if next.to_u64() >= n { (n - 1).to_i64() } else { next }
+                    s.jobs[ix].selected_piece = clamped
+                    s.tab = 2
+                    s.inspector_open = true
+                }
             }
         }
         .LocateFile => {
@@ -2318,6 +2509,19 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Proce
             if t.len() <= 8192 { s.magnet_input = t.clone() }
             if s.magnet_input.len() > 8192 { s.magnet_input = s.magnet_input[0..8192].clone() }
         }
+        .TrackerChanged(t) => {
+            s.tracker_field.set(t.clone())
+            if t.len() <= 2048 { s.tracker_input = t.clone() }
+            if s.tracker_input.len() > 2048 { s.tracker_input = s.tracker_input[0..2048].clone() }
+        }
+        .ToggleConfirmPublic => {
+            if !s.pending_is_bare {
+                s.import_msg = "This entry already has supplied trackers. Public hash confirmation is only needed for a trackerless bare hash."
+            } else {
+                s.pending_confirm_public = !s.pending_confirm_public
+                s.import_msg = if s.pending_confirm_public { "Bare hash marked public for this job. Public discovery stays off until you use the per-job 'Find public peers via VPN' action." } else { "Public-hash confirmation removed." }
+            }
+        }
         .SearchChanged(t) => {
             s.search_field.set(t.clone())
             if t.len() <= 512 { s.search_query = t.clone() }
@@ -2331,62 +2535,151 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Proce
         .ReviewMagnet => {
             let txt = trim_line(s.magnet_input)
             if txt.len() == 0 {
-                s.import_msg = "Paste a magnet link first."
-            } else if has_newline(txt.clone()) {
-                s.import_msg = "Magnet link must be one line."
+                s.import_msg = "Enter a magnet link or info hash first."
             } else {
-                let m = try { bloodswarm.metainfo.parse_magnet(txt.clone())? } catch { _ => { s.import_msg = "That magnet link is not valid."; return } }
-                s.pending_name = m.name.clone()
-                let hval: str = ""
-                if m.has_v1 { hval = "btih:${bloodswarm.metainfo.to_hex(m.info_hash_v1[0..20])}" }
-                if m.has_v2 {
-                    if hval.len() > 0 { hval = "${hval}  btmh:${bloodswarm.metainfo.to_hex(m.info_hash_v2[0..32])}" }
-                    else { hval = "btmh:${bloodswarm.metainfo.to_hex(m.info_hash_v2[0..32])}" }
-                }
-                s.pending_hash = hval
-                s.pending_trackers = []
-                for i in 0..m.trackers.len() { s.pending_trackers.push(mask_tracker(m.trackers[i])) }
-                s.pending_peer_hints = m.peers.len()
-                s.pending_magnet_uri = txt.clone()
-                s.screen = .MagnetReview
+                review_hash_text(mut s, txt)
             }
         }
         .ConfirmMagnet => {
-            if s.pending_magnet_uri.len() > 0 && s.pending_hash.len() > 0 {
-                // Unique work key from the magnet identifiers.
-                let key_src = if s.pending_hash.len() > 64 { s.pending_hash[0..64].clone() } else { s.pending_hash.clone() }
-                let mut_clean = std.bytes.Bytes.new()
-                let kb = std.bytes.of_str(ascii_lower(key_src.clone()))
-                for i in 0..kb.len() {
-                    let c = kb[i]
-                    if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { mut_clean.push_byte(c) }
+            if s.pending_magnet_uri.len() == 0 || (s.pending_hash_v1.len() == 0 && s.pending_hash_v2.len() == 0) {
+                s.import_msg = "No valid magnet or hash is under review."
+                return
+            }
+            let v1 = s.pending_hash_v1.clone()
+            let v2 = s.pending_hash_v2.clone()
+            // Deduplicate by canonical torrent identity across all live, partial,
+            // completed and metadata-pending jobs.
+            for i in 0..s.jobs.len() {
+                if job_matches_hash(s.jobs[i], v1.clone(), v2.clone()) {
+                    s.import_msg = "That torrent is already in the library (duplicate identity; no new job or network fetch)."
+                    s.selected = i.to_i64()
+                    s.screen = .Main
+                    return
                 }
-                let clean = std.bytes.Bytes.into_vec(move mut_clean)
-                let cs = std.text.from_utf8_lossy(clean.view_of())
-                let work_key = "magnet-${cs}"
+            }
+            // Resolve matching local metadata first. Never fetch over the network
+            // when valid local metadata already exists for every supplied hash.
+            let probe = probe_local_metadata(v1.clone(), v2.clone())
+            if probe.0 == 2 {
+                s.import_msg = "Local metadata cache for this hash is invalid or mismatched; it was not used."
+                return
+            }
+            if probe.0 == 1 {
+                let parsed = probe.1
+                let id = persist_id_for(parsed)
                 for i in 0..s.jobs.len() {
-                    if s.jobs[i].work_key == work_key || (s.jobs[i].info_hash.len() > 0 && s.jobs[i].info_hash == s.pending_hash) {
-                        s.import_msg = "That magnet is already in the library."
+                    if s.jobs[i].persist_id == id && s.jobs[i].persist_id.len() > 0 {
+                        s.import_msg = "That torrent is already in the library (duplicate identity; no new job or network fetch)."
+                        s.selected = i.to_i64()
                         s.screen = .Main
                         return
                     }
                 }
-                let j = Job { name: if s.pending_name.len() > 0 { s.pending_name.clone() } else { "magnet-metadata" }, info_hash: s.pending_hash.clone(), kind: 2, state: 0, detail: "Magnet entry ready. Start fetches metadata over BEP 10/BEP 9 using only the bound tunnel; metadata is verified against the magnet hashes and never served to peers." }
-                j.magnet_uri = s.pending_magnet_uri.clone()
-                j.work_key = work_key
+                let j = job_from_torrent(parsed, id.clone())
                 j.dest = s.settings.destination.clone()
-                if s.pending_trackers.len() > 0 {
-                    let g: Vec<str> = []
-                    for i in 0..s.pending_trackers.len() { g.push(s.pending_trackers[i].clone()); j.trackers.push(s.pending_trackers[i].clone()) }
-                    j.tracker_groups.push(g)
-                }
+                j.torrent_path = probe.2.clone()
                 s.jobs.push(j)
                 s.selected = (s.jobs.len() - 1).to_i64()
-                s.screen = .Main
                 s.tab = 0
                 s.inspector_open = true
-                s.import_msg = "Magnet entry added offline. Choose a tunnel and click Fetch metadata."
+                s.import_msg = "Local metadata found and verified; added without fetching metadata."
+                s.screen = .Main
+                sync_library(s)
                 refresh_available(mut s)
+                return
+            }
+            let key_id = if v1.len() > 0 { v1.clone() } else { v2.clone() }
+            let work_key = "magnet-${key_id}"
+            for i in 0..s.jobs.len() {
+                if s.jobs[i].work_key == work_key {
+                    s.import_msg = "That torrent is already in the library (duplicate identity)."
+                    s.selected = i.to_i64()
+                    s.screen = .Main
+                    return
+                }
+            }
+            let short_id = if key_id.len() > 12 { key_id[0..12].clone() } else { key_id.clone() }
+            let disp_name = if s.pending_name.len() > 0 { s.pending_name.clone() } else { "hash ${short_id}" }
+            let j = Job { name: disp_name, info_hash: key_id.clone(), kind: 2, state: 0, detail: "Hash/magnet entry ready. An info hash identifies torrent metadata; it is not a checksum of downloaded files. On Start, metadata is fetched over BEP 10/BEP 9 on the bound tunnel, verified against every supplied hash, and never served to peers." }
+            j.magnet_uri = s.pending_magnet_uri.clone()
+            j.hash_v1 = v1.clone()
+            j.hash_v2 = v2.clone()
+            j.has_v1 = v1.len() > 0
+            j.has_v2 = v2.len() > 0
+            j.work_key = work_key
+            j.dest = s.settings.destination.clone()
+            j.public_confirmed = s.pending_confirm_public && s.pending_is_bare
+            j.request_trackers = s.pending_request_trackers.clone()
+            if s.pending_trackers.len() > 0 {
+                let g: Vec<str> = []
+                for i in 0..s.pending_trackers.len() { g.push(s.pending_trackers[i].clone()); j.trackers.push(s.pending_trackers[i].clone()) }
+                j.tracker_groups.push(g)
+            }
+            s.jobs.push(j)
+            s.selected = (s.jobs.len() - 1).to_i64()
+            s.screen = .Main
+            s.tab = 0
+            s.inspector_open = true
+            s.import_msg = "Entry added offline. Info hash identifies metadata, not a file checksum. Choose a tunnel, then Start / Fetch metadata. Public DHT discovery stays off unless you use the per-job action."
+            refresh_available(mut s)
+        }
+        .ConfirmPublicSelected => {
+            if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
+                let ix = s.selected.to_u64()
+                let j = s.jobs[ix]
+                if j.kind != 2 {
+                    s.import_msg = "Public-hash confirmation applies only to metadata-pending hash entries."
+                } else if j.is_private {
+                    s.import_msg = "Public discovery is permanently disabled for private torrents (BEP 27)."
+                } else if j.trackers.len() > 0 {
+                    s.import_msg = "This job has supplied trackers. Public DHT discovery is only for trackerless bare hashes."
+                } else if j.worker_pid != 0 {
+                    s.import_msg = "Metadata fetch is active; stop it before changing public-hash confirmation."
+                } else {
+                    s.jobs[ix].public_confirmed = !s.jobs[ix].public_confirmed
+                    if !s.jobs[ix].public_confirmed { s.jobs[ix].discovery_requested = false }
+                    s.import_msg = if s.jobs[ix].public_confirmed { "Bare hash confirmed public for this job. Public discovery remains off until you click 'Find public peers via VPN'." } else { "Public-hash confirmation removed; discovery stays off." }
+                }
+            }
+        }
+        .FindPeersSelected => {
+            if s.selected >= 0 && s.selected.to_u64() < s.jobs.len() {
+                let ix = s.selected.to_u64()
+                let j = s.jobs[ix]
+                if j.kind != 2 {
+                    s.import_msg = "Public peer discovery is only available while fetching metadata for a bare hash."
+                } else if j.is_private {
+                    s.import_msg = "Public discovery is permanently disabled for private torrents (BEP 27)."
+                } else if j.trackers.len() > 0 {
+                    s.import_msg = "This job has supplied trackers; public DHT discovery is not used."
+                } else if !j.public_confirmed {
+                    s.import_msg = "Confirm that this bare hash is public before using public discovery."
+                } else if j.worker_pid != 0 {
+                    s.import_msg = "Metadata fetch is already active in a background worker."
+                } else {
+                    let mut_ok = true
+                    if s.route != 2 || s.route_device.len() == 0 {
+                        if !validate_saved_tunnel(mut s) { mut_ok = false }
+                        refresh_vpn_status(mut s)
+                    } else {
+                        let vres = bloodswarm.policy.validate_tunnel(s.route_device.clone(), s.route_local_ip.clone())
+                        if !vres.0 {
+                            s.route = 1
+                            s.route_local_ip = ""
+                            s.route_changed = "Live tunnel validation failed before public discovery"
+                            s.route_reason = "VPN lost · Downloads paused — ${vres.2}"
+                            s.import_msg = "VPN lost · Downloads paused"
+                            refresh_vpn_status(mut s)
+                            mut_ok = false
+                        }
+                    }
+                    if mut_ok {
+                        s.jobs[ix].discovery_requested = true
+                        s.jobs[ix].detail = "Public DHT discovery enabled for this job only: outbound get_peers (BEP 5, BEP 43 read-only) via tunnel. This lookup discloses the hash and your IP address to other DHT nodes. No announcing, no query serving, no public hash websites."
+                        s.import_msg = "Starting metadata fetch with public DHT discovery via VPN (disclosed to other DHT nodes)."
+                        launch_worker(mut s, ix)
+                    }
+                }
             }
         }
         .CancelMagnet => { s.screen = .Main }
@@ -2469,6 +2762,30 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Proce
         .Tick => {
             s.ticking = false
             poll_jobs(mut s)
+            if s.route == 2 && s.route_device.len() > 0 {
+                let now = bloodswarm.native.now_ms()
+                let ev = bloodswarm.policy.route_events_pending(s.route_event_fd)
+                if ev || now - s.last_route_check_ms >= 1000 {
+                    s.last_route_check_ms = now
+                    let dev = s.route_device.clone()
+                    let vres = bloodswarm.policy.validate_tunnel(dev.clone(), s.route_local_ip.clone())
+                    if !vres.0 {
+                        s.route = 1
+                        s.route_changed = "VPN protection lost (link/address/route/rule event or periodic check)"
+                        s.route_reason = "VPN lost · Downloads paused — ${vres.2}. Verified progress was kept. Validate the tunnel again and resume explicitly."
+                        s.import_msg = "VPN lost · Downloads paused"
+                        for i in 0..s.jobs.len() {
+                            if s.jobs[i].state == 4 {
+                                s.jobs[i].state = 1
+                                s.jobs[i].detail = "VPN lost · Downloads paused (queued job paused)."
+                            }
+                        }
+                        refresh_vpn_status(mut s)
+                    } else {
+                        refresh_vpn_status(mut s)
+                    }
+                }
+            }
         }
     }
     schedule_tick(mut s, mut cmds)
@@ -2538,10 +2855,135 @@ priv fn parse_window_size(txt: str) -> (f32, f32) {
     (0.0, 0.0)
 }
 
+priv fn str_starts(s: str, p: str) -> bool {
+    let b = std.bytes.of_str(s)
+    let pb = std.bytes.of_str(p)
+    if b.len() < pb.len() { return false }
+    for i in 0..pb.len() { if b[i] != pb[i] { return false } }
+    true
+}
+
+priv fn normalize_tracker_url(tok: str) -> str {
+    let low = ascii_lower(tok.clone())
+    let tb = std.bytes.of_str(tok)
+    if str_starts(low.clone(), "https://") { return "https://${std.text.from_utf8_lossy(tb[8..tb.len()])}" }
+    if str_starts(low.clone(), "http://") { return "http://${std.text.from_utf8_lossy(tb[7..tb.len()])}" }
+    if str_starts(low.clone(), "udp://") { return "udp://${std.text.from_utf8_lossy(tb[6..tb.len()])}" }
+    tok.clone()
+}
+
+fn parse_extra_trackers(txt: str) -> (Vec<str>, str) {
+    let out: Vec<str> = []
+    let err = ""
+    let b = std.bytes.of_str(txt)
+    let start: u64 = 0
+    for i in 0..b.len() + 1u64 {
+        let sep = i == b.len() || b[i] == ',' || b[i] == ';' || b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r'
+        if sep {
+            if i > start {
+                let raw = trim_line(std.text.from_utf8_lossy(b[start..i]))
+                if raw.len() > 0 {
+                    if raw.len() > 1024 { return (out, "Optional tracker URL is too long.".clone()) }
+                    let low = ascii_lower(raw.clone())
+                    if str_starts(low.clone(), "http://") { return (out, "Plaintext HTTP trackers are disabled. Use https:// or udp://.".clone()) }
+                    let norm = normalize_tracker_url(raw.clone())
+                    let nb = std.bytes.of_str(norm.clone())
+                    if str_starts(low.clone(), "https://") {
+                        let rest = std.text.from_utf8_lossy(nb[8..nb.len()])
+                        if rest.len() < 4 || !has(rest.clone(), "/") { return (out, "HTTPS tracker URL needs a host and path.".clone()) }
+                    } else if str_starts(low.clone(), "udp://") {
+                        let rest = std.text.from_utf8_lossy(nb[6..nb.len()])
+                        if rest.len() < 3 || !has(rest.clone(), ":") { return (out, "UDP tracker URL needs host:port.".clone()) }
+                    } else {
+                        return (out, "Tracker URL must start with https:// or udp:// (plaintext HTTP is disabled).".clone())
+                    }
+                    let mut_dup = false
+                    for k in 0..out.len() { if out[k] == norm { mut_dup = true } }
+                    if !mut_dup {
+                        if out.len() >= 16 { return (out, "Too many optional trackers (maximum 16).".clone()) }
+                        out.push(norm)
+                    }
+                }
+            }
+            start = i + 1
+        }
+    }
+    (out, err)
+}
+
+priv fn job_matches_hash(j: Job, v1: str, v2: str) -> bool {
+    bloodswarm.metainfo.job_identity_matches(j.hash_v1.clone(), j.hash_v2.clone(), j.info_hash.clone(), v1, v2)
+}
+
+/// Look up matching local metadata first. Returns (0 none, 1 valid, 2 invalid) + parsed + path.
+priv fn probe_local_metadata(v1: str, v2: str) -> (u8, bloodswarm.metainfo.Torrent, str) needs { std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys, bloodswarm.native.CryptoSys } {
+    let empty = bloodswarm.metainfo.Torrent {}
+    let candidates: Vec<str> = []
+    if v1.len() > 0 { candidates.push(bloodswarm.storage.torrent_store_path(v1.clone())) }
+    if v2.len() > 0 { candidates.push(bloodswarm.storage.torrent_store_path(v2.clone())) }
+    for i in 0..candidates.len() {
+        let raw = bloodswarm.storage.read_bytes_limited(candidates[i].clone(), 32 * 1024 * 1024)
+        if raw.len() == 0 { continue }
+        let parsed = try { bloodswarm.metainfo.parse(move raw.clone())? } catch { _ => return (2u8, empty, candidates[i].clone()) }
+        if bloodswarm.metainfo.torrent_matches_identities(parsed, v1.clone(), v2.clone()) {
+            return (1u8, parsed, candidates[i].clone())
+        }
+        return (2u8, empty, candidates[i].clone())
+    }
+    (0u8, empty, "")
+}
+
+/// Normalize, validate and stage a user-supplied magnet or bare info hash for review.
+priv fn review_hash_text(mut s: State, txt_in: str) needs { std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys, bloodswarm.native.CryptoSys } {
+    let txt = trim_line(txt_in)
+    if txt.len() == 0 || txt.len() > 8192 { s.import_msg = "Enter a magnet link, info hash or multihash."; return }
+    if has_newline(txt.clone()) { s.import_msg = "Input must not contain line breaks."; return }
+    let m = try { bloodswarm.metainfo.parse_hash_or_magnet(txt.clone())? } catch { _ => { s.import_msg = "That is not a valid magnet link, info hash or multihash. Check the length and characters."; return } }
+    let extra = parse_extra_trackers(s.tracker_input.clone())
+    if extra.1.len() > 0 { s.import_msg = extra.1.clone(); return }
+    let extra_tr = extra.0
+    let v1 = if m.has_v1 { bloodswarm.metainfo.to_hex(m.info_hash_v1[0..20]) } else { "" }
+    let v2 = if m.has_v2 { bloodswarm.metainfo.to_hex(m.info_hash_v2[0..32]) } else { "" }
+    let mut_all_raw: Vec<str> = []
+    for i in 0..m.trackers.len() { mut_all_raw.push(m.trackers[i].clone()) }
+    for i in 0..extra_tr.len() {
+        let mut_dup = false
+        for k in 0..mut_all_raw.len() { if mut_all_raw[k] == extra_tr[i] { mut_dup = true } }
+        if !mut_dup { mut_all_raw.push(extra_tr[i].clone()) }
+    }
+    s.pending_trackers = []
+    for i in 0..mut_all_raw.len() { s.pending_trackers.push(mask_tracker(mut_all_raw[i].clone())) }
+    s.pending_request_trackers = extra_tr.clone()
+    s.pending_name = m.name.clone()
+    let hval = if v1.len() > 0 {
+        if v2.len() > 0 { "v1 btih ${v1}  ·  v2 btmh ${v2}" } else { "v1 btih ${v1}" }
+    } else { "v2 btmh ${v2}" }
+    s.pending_hash = hval
+    s.pending_hash_v1 = v1.clone()
+    s.pending_hash_v2 = v2.clone()
+    s.pending_peer_hints = m.peers.len()
+    s.pending_is_bare = mut_all_raw.len() == 0
+    s.pending_confirm_public = false
+    // Keep a safe request URI: lowercase magnet scheme, or synthesize from a bare hash.
+    if str_starts(ascii_lower(txt.clone()), "magnet:") {
+        let tb = std.bytes.of_str(txt.clone())
+        s.pending_magnet_uri = "magnet:${std.text.from_utf8_lossy(tb[7..tb.len()])}"
+    } else if v1.len() > 0 {
+        s.pending_magnet_uri = "magnet:?xt=urn:btih:${v1}"
+    } else {
+        s.pending_magnet_uri = "magnet:?xt=urn:btmh:1220${v2}"
+    }
+    s.magnet_field.set(txt.clone())
+    s.magnet_input = txt.clone()
+    s.screen = .MagnetReview
+    s.import_msg = "Reviewed. Nothing is fetched until you add the entry and start it on a bound tunnel."
+}
+
 priv fn arg_is_magnet(arg: str) -> bool {
-    let b = std.bytes.of_str(arg)
-    let mag = std.bytes.of_str("magnet:")
-    b.len() >= 7 && b[0] == mag[0] && b[1] == mag[1] && b[2] == mag[2] && b[3] == mag[3] && b[4] == mag[4] && b[5] == mag[5] && b[6] == mag[6]
+    let t = trim_line(arg.clone())
+    if t.len() == 0 || t.len() > 8192 || has_newline(t.clone()) { return false }
+    let ok = try { bloodswarm.metainfo.parse_hash_or_magnet(t)?; true } catch { _ => false }
+    ok
 }
 
 priv fn arg_is_torrent(arg: str) -> bool {
@@ -2550,24 +2992,8 @@ priv fn arg_is_torrent(arg: str) -> bool {
     b.len() > 8 && b[b.len() - 8] == tor[0] && b[b.len() - 7] == tor[1] && b[b.len() - 6] == tor[2] && b[b.len() - 5] == tor[3] && b[b.len() - 4] == tor[4] && b[b.len() - 3] == tor[5] && b[b.len() - 2] == tor[6] && b[b.len() - 1] == tor[7]
 }
 
-priv fn review_magnet_text(mut s: State, txt: str) {
-    if txt.len() == 0 || txt.len() > 8192 || has_newline(txt.clone()) { s.import_msg = "That magnet link is not valid."; return }
-    let m = try { bloodswarm.metainfo.parse_magnet(txt.clone())? } catch { _ => { s.import_msg = "That magnet link is not valid."; return } }
-    s.magnet_field.set(txt.clone())
-    s.magnet_input = txt.clone()
-    s.pending_name = m.name.clone()
-    let hval: str = ""
-    if m.has_v1 { hval = "btih:${bloodswarm.metainfo.to_hex(m.info_hash_v1[0..20])}" }
-    if m.has_v2 {
-        if hval.len() > 0 { hval = "${hval}  btmh:${bloodswarm.metainfo.to_hex(m.info_hash_v2[0..32])}" }
-        else { hval = "btmh:${bloodswarm.metainfo.to_hex(m.info_hash_v2[0..32])}" }
-    }
-    s.pending_hash = hval
-    s.pending_trackers = []
-    for ti in 0..m.trackers.len() { s.pending_trackers.push(mask_tracker(m.trackers[ti])) }
-    s.pending_peer_hints = m.peers.len()
-    s.pending_magnet_uri = txt.clone()
-    s.screen = .MagnetReview
+priv fn review_magnet_text(mut s: State, txt: str) needs { std.sys.Env, std.sys.Fs, bloodswarm.native.NetSys, bloodswarm.native.CryptoSys } {
+    review_hash_text(mut s, txt)
 }
 
 pub fn main() -> u8 {
@@ -2591,7 +3017,16 @@ pub fn main() -> u8 {
         let s = State {}
         s.settings = bloodswarm.storage.load_settings()
         if s.settings.destination.len() == 0 { s.settings.destination = bloodswarm.storage.downloads_dir() }
+        s.route_event_fd = bloodswarm.policy.route_events_open()
         restore_library(mut s)
+        // Restore the saved tunnel preference on every launch and validate it
+        // live. Never reuse a previous validation result and never pick another
+        // interface silently.
+        if s.settings.selected_interface.len() > 0 {
+            s.route_device = s.settings.selected_interface.clone()
+            let _ok = validate_saved_tunnel(mut s)
+            refresh_vpn_status(mut s)
+        }
         // Open With / URI / desktop-launcher file arguments are treated as data only.
         for ai in 0..args.len() {
             let arg = args[ai]
@@ -2629,7 +3064,7 @@ pub fn main() -> u8 {
         if screnv == "vpn" { s.interfaces = bloodswarm.policy.interface_list(); s.screen = .Vpn }
         if screnv == "settings" { s.screen = .Settings }
         if screnv == "privacy" { s.screen = .Privacy }
-        if screnv == "magnet" { s.screen = .Magnet }
+        if screnv == "magnet" || screnv == "hash" { s.screen = .Magnet }
         ui.app.run("BloodSwarm", mut_w, mut_h, s, draw, on)
     }
 }

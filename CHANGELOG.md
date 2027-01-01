@@ -2,6 +2,40 @@
 
 All notable changes to BloodSwarm are documented here. The project uses a `vMAJOR.MINOR.PATCH` scheme; prereleases carry an `-alpha.N` suffix.
 
+## Unreleased (main, after v0.3.0-alpha.1)
+
+Compatibility, hash discovery, VPN policy-routing and download-integrity work on `main`. The latest published tag remains `v0.3.0-alpha.1`. **Privacy-first. Download-only. Built in Blood.**
+
+### Fixed
+
+- BitTorrent v1 metainfo now accepts non-power-of-two piece lengths inside the existing size bounds. Pure v2 and hybrid torrents still require a BEP 52 power-of-two piece length.
+- File-selection parsing accepts both the compact digit form and the comma-separated form written by the desktop UI.
+- Tracker completion reporting no longer treats selected-file completion as whole-torrent completion. `left` is whole-torrent remaining bytes. `event=completed` is sent only when the entire torrent finishes in this session after successful finalization. Partial selections, failed writes and content already present at session start do not send `completed`. Stopped announces are sent when the tunnel is still valid. `uploaded=0` is unchanged.
+- Tunnel validation now inspects Linux policy routing rules and the tables those rules consult, then checks effective IPv4 lookups for unbound, device-bound and source-bound sockets. A default route that exists only in an unused table is refused. Genuine split-tunnel fallback is still refused. Interface names, table numbers and firewall marks are not hardcoded.
+- Completed library entries can be verified again with Force recheck. Recheck hashes local files and does not start a download or announce to trackers.
+- Piece-map tiles are clickable buttons, support arrow-key navigation, and no longer invent verification state when the piece map is missing. Large maps aggregate tile ranges from the real piece map.
+- The adaptive request pipeline cap now uses measured peer bytes per second. A stray `* 1000` in the denominator had clamped almost every peer to 4 outstanding blocks, which limited uncapped downloads to roughly one pipeline of 16 KiB requests.
+
+### Added
+
+- Bare info-hash and magnet paste: v1 hex/Base32, v2 SHA-256 hex, `1220`-prefixed multihashes, and hybrid magnets. Whitespace and hex case are normalized; conflicting identifiers are rejected. Fetched metadata is verified against every supplied hash and never served.
+- HTTPS tracker support remains the production TLS path. BEP 15 UDP tracker announce is available on the bound tunnel, outbound-only, with `uploaded=0` and `port=0`.
+- Optional read-only public DHT discovery (BEP 5 `get_peers` with BEP 43 `ro=1`) for an explicitly confirmed public bare hash. It is off by default, refused for private torrents, bound to the validated tunnel, and never announces, serves queries or listens.
+- VPN status panel: interface, protocol, routing validation, kill-switch, DNS protection, file payload uploaded, and last successful validation, with verified/blocked/unverified labels.
+- Isolated policy-routing tests that reproduce a WireGuard full-tunnel arrangement with a physical default route in the main table, using synthetic addresses, table numbers and marks.
+- Dual-stack privacy tests with IPv6 enabled and positive controls for alternative IPv4/IPv6 routes.
+- Hash-flow, selection, discovery and tracker-accounting regression suites.
+- Pipeline-cap regression covering slow-link, 4 MB/s and uncapped rates. Tracker user-agent on `main` is `BloodSwarm/0.3.0-alpha.2`.
+- Benchmark harness now gives the libtorrent reference client the same size-scaled deadline as BloodSwarm. The previous 30 s client cutoff aborted 256 MiB and 1 GiB runs at the 4 MB/s throttle.
+- Repository Git identity policy, hooks and CI checks so commits stay under echelong without AI attribution.
+
+### Not included / known gaps
+
+- Live commercial WireGuard policy validation passed on the development machine after the tunnel came up. Public-swarm use over that tunnel remains **UNVERIFIED**.
+- Real commercial VPN provider behavior, public swarms and real OS suspend/wake remain **UNVERIFIED**.
+- File-manager drag-and-drop remains **BLOCKED** by the Linux host toolkit.
+- PEX, LSD, UPnP/NAT-PMP and web seeds remain unimplemented.
+
 ## v0.3.0-alpha.1 - 2026-12-30
 
 Performance, download-management and privacy milestone. **Privacy-first. Download-only. Built in Blood.**

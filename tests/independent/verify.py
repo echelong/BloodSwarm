@@ -822,7 +822,12 @@ def _blood_test_cmd(filename):
 
 
 def _blood_cmd():
-    return _blood_test_cmd("engine_ref_tests.blood")
+    # Dead first-tier trackers and policy revalidation can exceed the default
+    # 30s Blood test-case timeout even when the download itself is healthy.
+    return _blood_test_cmd("engine_ref_tests.blood") + [
+        "--timeout",
+        "bloodswarm.engineref.independent reference seeder download-only harness=120",
+    ]
 
 
 def run_worker_job(job_dir, extra_env=None, timeout=90):
@@ -1086,7 +1091,14 @@ def main():
             check(f"{name}: engine refused injected peer request", rep.get("refused_requests", 0) >= 1, rep.get("refused_requests"))
         check(f"{name}: tracker reports uploaded=0 always", len(client_ann) >= 2 and all(r["uploaded"] == 0 for r in client_ann), client_ann)
         check(f"{name}: tracker reports port=0 (no listener)", all(r["port"] == 0 for r in client_ann))
-        check(f"{name}: tracker got completed event", any(r["event"] == "completed" and r["left"] == 0 for r in client_ann), client_ann)
+        if name == "selective":
+            started = [r for r in client_ann if r["event"] == "started"]
+            check(f"{name}: started left is whole-torrent remaining", bool(started) and started[0]["left"] == manifest["total_size"], {"started": started, "total_size": manifest["total_size"]})
+            check(f"{name}: partial selection does not announce completed", not any(r["event"] == "completed" for r in client_ann), client_ann)
+            check(f"{name}: no announce claims left=0 while unselected pieces remain", all(r["left"] > 0 for r in client_ann), client_ann)
+            check(f"{name}: completed_event_reported is false", rep.get("completed_event_reported") is False, rep.get("completed_event_reported"))
+        else:
+            check(f"{name}: tracker got completed event", any(r["event"] == "completed" and r["left"] == 0 for r in client_ann), client_ann)
         if expected_files is not None:
             exp_names = sorted(expected_files)
             check(f"{name}: downloaded file set matches selection", sorted(files.keys()) == exp_names, sorted(files.keys()))
@@ -1294,7 +1306,7 @@ def main():
         p_after2 = big_proxy.stats.snapshot()
         alt_after = net.alt_snapshot()
         check("tunnel_down: protection loss detected", rep.get("state") == 6 and rep.get("protection_lost") is True and rep.get("ok") is False, rep.get("error", rep))
-        check("tunnel_down: protection loss named in report", "protection lost" in (rep.get("error") or "").lower(), rep.get("error"))
+        check("tunnel_down: protection loss named in report", "vpn lost" in (rep.get("error") or "").lower() and "downloads paused" in (rep.get("error") or "").lower(), rep.get("error"))
         check("tunnel_down: verified pieces preserved", rep.get("pieces_verified", 0) >= 1 and rep.get("resumable") is True, rep.get("pieces_verified"))
         check("tunnel_down: zero payload and no final files", rep.get("payload_sent_bytes", 0) == 0 and rep.get("piece_msgs_sent", 0) == 0 and len(final_files(dest)) == 0, list(final_files(dest).keys()))
         check("tunnel_down: partial staging preserved", len(partial_dirs(dest)) >= 1, dirs(dest))

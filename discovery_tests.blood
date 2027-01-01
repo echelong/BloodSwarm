@@ -1,0 +1,36 @@
+namespace bloodswarm.discovery
+
+test "public discovery is permanently refused for private torrents" {
+    provide { bloodswarm.native.NetSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let r = lookup(Config { info_hash: [1u8; 20], device: "wg-fixture", local_ip: "10.66.0.2", is_private: true })
+        assert !r.ok
+        assert r.queries_sent == 0
+        assert r.responses == 0
+        assert r.peers.len() == 0
+        assert r.error.len() > 0 && contains(r.error.clone(), "private")
+    }
+}
+
+test "public discovery refuses an unvalidated route before any DNS or UDP" {
+    provide { bloodswarm.native.NetSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let r = lookup(Config { info_hash: [2u8; 20], device: "", local_ip: "", is_private: false })
+        assert !r.ok
+        assert r.queries_sent == 0
+        assert r.peers.len() == 0
+        assert r.error.len() > 0
+    }
+}
+
+priv fn contains(s: str, needle: str) -> bool {
+    let h = std.bytes.of_str(s)
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0 || h.len() < n.len() { return false }
+    let i: u64 = 0
+    while i + n.len() <= h.len() {
+        let mut_ok = true
+        for j in 0..n.len() { if h[i + j] != n[j] { mut_ok = false } }
+        if mut_ok { return true }
+        i += 1
+    }
+    false
+}

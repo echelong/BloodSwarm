@@ -1,0 +1,43 @@
+namespace bloodswarm.hashtest
+
+priv fn env_text(name: str) -> str needs { std.sys.Env } {
+    try { std.os.env(name)? } catch { _ => "" }
+}
+
+test "duplicate paste matches existing job identities including hybrid overlap" {
+    assert bloodswarm.metainfo.job_identity_matches("aaaa", "", "aaaa", "aaaa", "")
+    assert bloodswarm.metainfo.job_identity_matches("", "bbbb", "bbbb", "", "bbbb")
+    // Hybrid job matches a paste of either supplied identity.
+    assert bloodswarm.metainfo.job_identity_matches("aaaa", "bbbb", "aaaa", "aaaa", "")
+    assert bloodswarm.metainfo.job_identity_matches("aaaa", "bbbb", "aaaa", "", "bbbb")
+    // Legacy job without canonical fields falls back to info_hash.
+    assert bloodswarm.metainfo.job_identity_matches("", "", "cccc", "cccc", "")
+    // Different identity is not a duplicate.
+    assert !bloodswarm.metainfo.job_identity_matches("aaaa", "bbbb", "aaaa", "dddd", "")
+    assert !bloodswarm.metainfo.job_identity_matches("aaaa", "", "aaaa", "", "bbbb")
+}
+
+test "fetched local metadata matches every supplied identity and is usable without refetch" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, bloodswarm.native.NetSys, bloodswarm.native.CryptoSys } {
+        let root = env_text("BLOODSWARM_HASH_TEST_ROOT")
+        let meta_path = env_text("BLOODSWARM_HASH_TEST_META")
+        if root.len() > 0 && meta_path.len() > 0 {
+            let raw = bloodswarm.storage.read_bytes_limited(meta_path.clone(), 32 * 1024 * 1024)
+            assert raw.len() > 0
+            let orig = raw.clone()
+            let t = bloodswarm.metainfo.parse(move raw)?
+            assert t.has_v1
+            let v1 = bloodswarm.metainfo.to_hex(t.info_hash_v1[0..20])
+            assert bloodswarm.metainfo.torrent_matches_identities(t, v1.clone(), "")
+            assert !bloodswarm.metainfo.torrent_matches_identities(t, "ffffffffffffffffffffffffffffffffffffffff", "")
+            // The real fetched bytes are already stored in the isolated local
+            // metadata cache path keyed by identity; the production flow resolves
+            // this before any network fetch.
+            let stored = bloodswarm.storage.read_bytes_limited("${root}/state/bloodswarm/torrents/${v1}.torrent", 32 * 1024 * 1024)
+            assert stored.len() == orig.len()
+            assert stored.len() == bloodswarm.storage.read_bytes_limited(meta_path.clone(), 32 * 1024 * 1024).len()
+            // Duplicate paste of the same hash against the completed job identity.
+            assert bloodswarm.metainfo.job_identity_matches(v1.clone(), "", v1.clone(), v1.clone(), "")
+        }
+    }
+}

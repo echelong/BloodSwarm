@@ -4,7 +4,7 @@
 
 BloodSwarm is an original, local-first KDE BitTorrent desktop client written in Blood 0.0.25. It is designed around an explicit network policy: the app starts offline, internet download requires a user-selected, already-configured VPN tunnel interface, and the engine has no file-upload or seeding path. It is not affiliated with BiglyBT or any other BitTorrent client.
 
-> **Status: alpha prerelease (`v0.3.0-alpha.1`).** Strictly download-only client with an asynchronous background worker, live UI progress, pause/resume/restart/recheck, queue/concurrency, selective files and priorities, magnet metadata (BEP 9/10) and pure v2/hybrid downloads. The engine was independently verified against libtorrent 2.1.3 in an isolated network namespace (`193/193` checks), benchmarked on a controlled swarm, and exercised in a >5 minute endurance run. A real commercial VPN tunnel, real OS suspend/wake and public swarms were not available on the development host; see [Current limitations](#current-limitations-and-unverified-items).
+> **Status: alpha prerelease.** The latest published tag is `v0.3.0-alpha.1`. Current `main` is a strictly download-only client with an asynchronous background worker, live UI progress, pause/resume/restart/recheck, queue/concurrency, selective files and priorities, magnet and bare-hash metadata (BEP 9/10), HTTPS and UDP trackers, optional read-only DHT discovery, non-power-of-two v1 torrents, and pure v2/hybrid downloads. Independent verification uses libtorrent 2.1.3 in an isolated network namespace. Public-swarm use, real OS suspend/wake and public DHT/UDP trackers remain unverified; see [Current limitations](#current-limitations-and-unverified-items).
 
 ![BloodSwarm after a Local test, showing the permanent DOWNLOAD ONLY indicator and measured download statistics](docs/screenshot-local-test.png)
 
@@ -25,16 +25,16 @@ BloodSwarm is an original, local-first KDE BitTorrent desktop client written in 
 - **No switches.** Settings, CLI arguments, session state and saved files contain no upload, seeding, sharing-ratio or upload-bandwidth option. Old settings keys are ignored on load.
 - **Honest tracker reports.** Tracker announces always send `uploaded=0` and `port=0`; the completion announce sends `event=completed` with `uploaded=0`.
 - **Narrow metadata path.** Magnet BEP 9/10 retrieval sends only the BEP 10 handshake and `ut_metadata` requests for verified metadata. BloodSwarm never serves metadata, never answers `ut_metadata` data requests, and ignores unsupported extension messages.
-- **No listener or discovery.** No DHT, PEX, LSD, UPnP, NAT-PMP, web seed or incoming peer listener exists in this build. Discovery preferences (DHT/PEX/LSD/UPnP) are stored separately, default OFF, and are clearly marked unavailable on the Privacy page; no discovery traffic occurs in either state. Private torrents (BEP 27) keep public discovery forbidden.
-- **Tunnel policy.** Production requires a selected non-loopback, non-default-route IPv4 tunnel (`tun`/`tap`/`wireguard`/`ppp`). Ordinary Ethernet/Wi-Fi/bridge/veth/dummy/loopback interfaces are refused before DNS or sockets. Sockets bind to the selected interface (`SO_BINDTODEVICE`) and local address; DNS uses a bound UDP socket to the configured resolver. Production requires HTTPS trackers. HTTP/private-address test policy exists only in the isolated verification harness and cannot be enabled from the UI or saved settings.
-- **Runtime protection.** During a transfer the engine revalidates tunnel identity, link state, IPv4 address, full default/def1 route and bind every second. Interface removal/replacement, route loss or link-down stops networking immediately, reports protection loss, closes peer sockets and keeps verified pieces for explicit resume.
+- **No listener.** There is no incoming peer listener, PEX, LSD, UPnP, NAT-PMP or web seed. Optional public DHT discovery is outbound-only, off by default, and available only for an explicitly confirmed public bare hash. It sends BEP 5 `get_peers` with BEP 43 read-only behavior, never announces, never answers queries, and never serves metadata. Private torrents (BEP 27) keep public discovery forbidden.
+- **Tunnel policy.** Production requires a selected non-loopback IPv4 tunnel (`tun`/`tap`/`wireguard`/`ppp`) with effective full-tunnel routing, including Linux policy routing. Ordinary Ethernet/Wi-Fi/bridge/veth/dummy/loopback interfaces are refused before DNS or sockets. Sockets bind to the selected interface (`SO_BINDTODEVICE`) and local address; DNS uses a bound UDP socket to the configured resolver. Production accepts HTTPS trackers and BEP 15 UDP trackers. HTTP/private-address test policy exists only in the isolated verification harness and cannot be enabled from the UI or saved settings.
+- **Runtime protection.** During a transfer the engine revalidates tunnel identity, link state, IPv4 address, effective full-tunnel routing and bind every second. Interface removal/replacement, route loss or link-down stops networking immediately, reports protection loss, closes peer sockets and keeps verified pieces for explicit resume.
 - **Zero uploads is not anonymity.** Peers and trackers can still see the address you connect from. A VPN changes that address; it cannot guarantee anonymity or make a download untraceable.
 
 ## Independent verification
 
 `tests/independent/run_verified_download.sh` runs `tests/independent/verify.py` inside a fresh `unshare -rn` namespace with a genuine client TUN (`tun0`), an alternative route monitor (`alt0`), a server-side `dummy0`, and no host network. An unmodified **libtorrent 2.1.3** client is the reference seeder; a Python HTTP/HTTPS tracker (test CA for TLS), a protocol-aware TCP proxy, bound DNS server and `tcpdump` pcap parser observe every flow. libtorrent is a test dependency only.
 
-Observed on the development machine (`/tmp/bs-ev8` and final rerun): **193 checks, 193 passed, 0 failed.** The suite covers complete and selective downloads, metadata/magnet, pure v2 and hybrid v2, tracker tier failover, HTTPS with bound DNS, DNS/AAAA fail-closed cases, restart overwrite refusal, crash resume with recheck, stalled-network resume, tunnel down/replacement/def1 loss/route change, alternative-route and IPv6 leak monitors, worker download/recheck, and the policy matrix (dummy/ethernet/bridge/veth/loopback/wg0).
+Observed on the development machine (`/tmp/bs-verify-final`): **196 checks, 196 passed, 0 failed.** The suite covers complete and selective downloads, metadata/magnet, pure v2 and hybrid v2, tracker tier failover, HTTPS with bound DNS, DNS/AAAA fail-closed cases, restart overwrite refusal, crash resume with recheck, stalled-network resume, tunnel down/replacement/def1 loss/route change, alternative-route and IPv6 leak monitors, worker download/recheck, and the policy matrix (dummy/ethernet/bridge/veth/loopback/wg0).
 
 Key results:
 
@@ -80,18 +80,18 @@ Observed result: **14/14 checks passed** (evidence [`docs/ui-worker-v0.3.0-alpha
 - **Asynchronous download engine (`engine.blood`)**: nonblocking concurrent peer connect (`PendingConn`), outbound-only TCP, adaptive request pipeline bounded by measured peer throughput, rarest-first priority scheduling, timeout/cancel/endgame handling, stalled detection, multiple candidate peers and slow-peer replacement, runtime tunnel revalidation, staged private files with `pwrite`/`ftruncate`/`fsync`/rename, v1 SHA-1 and v2/hybrid SHA-256 Merkle verification, background verification/write pool, JSON progress status and completion report.
 - **Detached background worker (`worker.blood`)**: hidden `--bloodswarm-worker <job_dir>` mode for `download`, `metadata` and `recheck`; writes private request/status files atomically; enforces the same tunnel/HTTPS policy as production; watches the UI parent and cancels on parent death so no orphan keeps downloading; never listens and never serves metadata or file pieces.
 - **Download management (`main.blood`)**: persistent library, queue (`max_concurrent` 1–4), per-job Start/Resume, Pause, Stop, Force recheck, Restart, Remove (keeps files), Delete downloaded files with confirmation, selective file Include/Skip and priority cycling, local test, live progress/speed/ETA/current and peak/average speed, piece map, files list, sources, trackers and privacy inspector.
-- **Magnet and v2**: magnet paste with masked tracker review; metadata worker fetches and verifies metadata over BEP 9/10 narrow control messages, then downloads from the fetched torrent; pure v2 and hybrid v1+v2 torrents parse and verify; tracker tier failover.
-- **VPN/privacy policy (`policy.blood`)**: tunnel classification (`tun`, `tap`, `wireguard`, `ppp`; rejects Ethernet/Wi-Fi/bridge/veth/dummy/loopback/ipip), UP/IPv4/full-default-route-or-def1 validation, bind check, per-second revalidation with fail-closed protection loss.
-- **Blood Neon UI 2.0**: permanent download-only indicator; no upload graphs or ratios; all speeds/bytes/elapsed/source counts come from measured worker/engine reports; reduced-motion, session-only, concurrency and discovery preference persistence; privacy page explains limits honestly.
+- **Magnet, bare hash and v2**: magnet or info-hash paste with masked tracker review; metadata worker fetches and verifies metadata over BEP 9/10 narrow control messages, then downloads from the fetched torrent; v1 torrents may use non-power-of-two piece lengths; pure v2 and hybrid v1+v2 torrents parse and verify; tracker tier failover; optional user-supplied HTTPS or UDP trackers.
+- **VPN/privacy policy (`policy.blood`)**: tunnel classification (`tun`, `tap`, `wireguard`, `ppp`; rejects Ethernet/Wi-Fi/bridge/veth/dummy/loopback/ipip), UP/IPv4/effective full-tunnel validation including policy routing, bind check, per-second revalidation with fail-closed protection loss.
+- **Blood Neon UI 2.1**: permanent download-only indicator; no upload graphs or ratios; all speeds/bytes/elapsed/source counts come from measured worker/engine reports; VPN status panel; interactive piece map; reduced-motion, session-only, concurrency and discovery preference persistence; privacy page explains limits honestly.
 - **Local test**: first-party isolated AF_UNIX socket-pair download, verification, injected upload request refusal and temporary-file cleanup for v1 and hybrid.
 - **Build and install**: user-local install/update/uninstall scripts, desktop entry, icons, release tarball with SHA-256.
 
 ## Current limitations and unverified items
 
-- **Real commercial VPN not tested.** No real WireGuard/OpenVPN subscription was available. The production HTTPS/TLS path, bound DNS and genuine `tun0` policy are verified in the isolated namespace with a generated test CA; real commercial VPN server behavior and public-swarm throughput remain **UNVERIFIED**.
+- **Public-swarm VPN use not verified.** Isolated genuine `tun0` tests cover policy, TLS, UDP and revalidation logic. Live commercial WireGuard policy validation passed with non-invasive route lookups; public-swarm throughput and leak capture over that tunnel remain **UNVERIFIED**.
 - **Real OS suspend/wake not tested.** Tunnel/network interruption is covered by proxy forwarding pause, TUN down/up, replacement and netns tests; host suspend/wake is **UNVERIFIED**.
 - **Drag-and-drop is BLOCKED by the Linux host toolkit.** No file-drop event API is exposed to the Blood app; **Add .torrent** uses the native picker and CLI/Open-With arguments. Drag-and-drop from a file manager is not available.
-- **No discovery implementations.** DHT, PEX, LSD, UPnP/NAT-PMP and UDP trackers are intentionally absent; discovery preferences only store user intent.
+- **Public DHT and UDP trackers are isolated-only evidence.** Optional read-only DHT and BEP 15 UDP are implemented and covered by synthetic isolated tests. Public DHT swarms and public UDP trackers remain **UNVERIFIED**. PEX, LSD, UPnP/NAT-PMP and web seeds are absent.
 - **No rate limits.** There is no download speed limit control and no upload limit because file upload does not exist.
 - **Piece-map tile click.** The Pieces (Pulse) map renders all piece tiles and the selected file row works, but clicking an individual tile did not change inspector selection in the KDE test; per-tile inspection is **UNVERIFIED**.
 - **Single-machine evidence.** Benchmark and endurance numbers are isolated-network measurements on one host, not a public-swarm comparison.
@@ -110,8 +110,13 @@ blood test native_tests.blood
 blood test metainfo_tests.blood
 blood test localtest_tests.blood
 blood test download_only_tests.blood
+blood test engine_pipeline_tests.blood
 blood test engine_ref_tests.blood
 blood test policy_tests.blood
+blood test policy_route_probe.blood
+blood test discovery_tests.blood
+blood test hash_flow_tests.blood
+blood test selection_tests.blood
 blood test worker_tests.blood
 ```
 
@@ -137,7 +142,7 @@ Download `bloodswarm-0.3.0-alpha.1-linux-x86_64.tar.gz` and its `SHA256SUMS` fro
 
 ## Tests
 
-`33/33` first-party Blood tests pass on the development machine: bencode 9, native 6, metainfo 6, local test 2, download-only regression 5, engine harness 1, policy 3, worker harness 1. The independent verification suite adds `193/193` checks against libtorrent, the proxy, bound DNS and `tcpdump`; the endurance suite adds `36/36`; the KDE UI + production worker integration adds `14/14`. The controlled benchmark, endurance and KDE interactive checks are documented in [TESTING.md](TESTING.md) and [CHANGELOG.md](CHANGELOG.md). GitHub Actions runs the Blood suites and the independent job; both jobs passed in [run 52845145206](https://github.com/echelong/BloodSwarm/actions/runs/52845145206). CI is not a substitute for hardware and desktop verification.
+First-party Blood tests on the development machine: bencode 9, native 6, metainfo 10, local test 2, download-only regression 5, pipeline 1, engine harness 1, policy 3, policy-route probe 1, discovery 2, hash-flow identity 2, selection 1, worker harness 1. Independent suites cover libtorrent verification, tracker accounting, policy routing, dual-stack privacy and hash-flow discovery. The published `v0.3.0-alpha.1` evidence remains the 193-check verifier, 36-check endurance run and 14-check KDE UI integration documented in [TESTING.md](TESTING.md) and [CHANGELOG.md](CHANGELOG.md). GitHub Actions runs the Blood suites and the independent job. CI is not a substitute for hardware and desktop verification.
 
 ## License
 

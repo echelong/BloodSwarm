@@ -7,6 +7,8 @@ dist/
 # Local scratch and evidence
 *.log
 *.jpg
+__pycache__/
+*.pyc
 # PNGs are ignored except icon assets and documentation screenshots
 *.png
 !assets/icons/*.png

@@ -12,9 +12,15 @@ blood test native_tests.blood
 blood test metainfo_tests.blood
 blood test localtest_tests.blood
 blood test download_only_tests.blood
+blood test engine_pipeline_tests.blood
 blood test engine_ref_tests.blood
 blood test policy_tests.blood
+blood test policy_route_probe.blood
+blood test discovery_tests.blood
+blood test hash_flow_tests.blood
+blood test selection_tests.blood
 blood test worker_tests.blood
+sh tests/identity/run_identity_policy_tests.sh
 ```
 
 Observed results on the development machine (Fedora 45 x86_64):
@@ -23,12 +29,18 @@ Observed results on the development machine (Fedora 45 x86_64):
 |---|---|
 | `bencode_tests.blood` | 9/9 passed |
 | `native_tests.blood` | 6/6 passed |
-| `metainfo_tests.blood` | 6/6 passed (v1/v2/hybrid, BEP 52 hashing/verification, magnet parsing) |
+| `metainfo_tests.blood` | 10/10 passed (v1/v2/hybrid, non-power-of-two v1 pieces, BEP 52 hashing/verification, magnet and bare-hash parsing) |
 | `localtest_tests.blood` | 2/2 passed (v1 and hybrid; download verified and peer upload request refused) |
 | `download_only_tests.blood` | 5/5 passed |
+| `engine_pipeline_tests.blood` | 1/1 passed |
 | `engine_ref_tests.blood` | 1/1 (no-op pass when env vars are unset; also run by the independent verifier) |
 | `policy_tests.blood` | 3/3 passed (link classification, loopback refusal, IPv4 validation) |
+| `policy_route_probe.blood` | 1/1 (no-op pass when `BLOODSWARM_POLICY_IFACE` is unset) |
+| `discovery_tests.blood` | 2/2 passed (private-torrent refusal, unvalidated-route refusal) |
+| `hash_flow_tests.blood` | 2/2 passed |
+| `selection_tests.blood` | 1/1 passed |
 | `worker_tests.blood` | 1/1 (no-op pass when `BLOODSWARM_WORKER_DIR` is unset; exercised by the independent verifier) |
+| `tests/identity/run_identity_policy_tests.sh` | identity policy regressions passed |
 
 `download_only_tests.blood` is the permanent regression guard:
 
@@ -37,6 +49,15 @@ Observed results on the development machine (Fedora 45 x86_64):
 - Static scan: `main.blood` contains no upload/seeding controls and contains the permanent `DOWNLOAD ONLY` indicator. `worker.blood` and `metadata.blood` are checked for no listener, no metadata serving.
 - Policy gates refuse unbound, loopback and default-route operation without opening network sockets.
 - Tracker query construction always includes `uploaded=0` and `port=0`.
+
+Additional isolated suites:
+
+```sh
+BS_EVIDENCE_DIR=/tmp/bs-tracker BLOODSWARM_REF_PYTHON=/tmp/refclient-venv/bin/python tests/independent/run_tracker_accounting_repro.sh
+BS_EVIDENCE_DIR=/tmp/bs-dualstack tests/independent/run_dualstack.sh
+tests/independent/run_policy_routing.sh
+BS_HASH_EVIDENCE_DIR=/tmp/bs-hash-flow BLOODSWARM_REF_PYTHON=/tmp/refclient-venv/bin/python tests/independent/run_hash_flow_test.sh
+```
 
 ## Independent verification
 
@@ -48,7 +69,7 @@ python3.12 -m venv /tmp/refclient-venv
 BS_EVIDENCE_DIR=/tmp/bs-ev8 BLOODSWARM_REF_PYTHON=/tmp/refclient-venv/bin/python tests/independent/run_verified_download.sh
 ```
 
-Observed result: `{"ok": true, "checks_total": 193, "checks_failed": 0}` (evidence `/tmp/bs-ev8`).
+Observed result: `{"ok": true, "checks_total": 196, "checks_failed": 0}` (evidence `/tmp/bs-verify-final`).
 
 Coverage in `verify.py` / `testns.py`:
 
@@ -78,13 +99,13 @@ BS_ENDURANCE_DIR=/tmp/bs-endurance BLOODSWARM_REF_PYTHON=/tmp/refclient-venv/bin
 
 Runs the **release worker binary** in the isolated TUN network. The soak fixture is 8,000,000 bytes at a 24,000 B/s proxy (about 5.5 minutes of active transfer; 245 pieces). During the soak it performs: pause/cancel + restart with resumed pieces, a 5-second forwarding outage, forced SIGKILL, a corrupted staged piece rejected by recheck, and final completion. It samples worker RSS, file descriptors, CPU ticks, disk write bytes, and status speeds; verifies final SHA-256, no staging leftovers, no orphan worker, and zero payload upload via status and proxy.
 
-Additional scenarios in the same run: disk-write exhaustion via `RLIMIT_FSIZE` (worker fails closed without final file, then completes after the limit is restored), two simultaneous workers, selective download, pure v2 and hybrid v2, magnet metadata fetch then download with no metadata served, and `tun0` down protection loss + explicit resume. Results are saved in `endurance.json` in `BS_ENDURANCE_DIR`; see the release notes/README for the observed totals.
+Additional scenarios in the same run: an uninterrupted 48,000,000-byte transfer at 24,000 B/s lasting more than 30 minutes, disk-write exhaustion via `RLIMIT_FSIZE` (worker fails closed without final file, then completes after the limit is restored), two simultaneous workers, selective download, pure v2 and hybrid v2, magnet metadata fetch then download with no metadata served, and `tun0` down protection loss + explicit resume. Results are saved in `endurance.json` in `BS_ENDURANCE_DIR`. Observed result on the development machine: **39/39 checks passed** (`/tmp/bs-endurance-final`).
 
 ## Local test and KDE interactive checks
 
 1. Start BloodSwarm. The first screen is offline with **Privacy-first. Download-only. Built in Blood.**, Add torrent, Choose VPN and Run local test, and the rail shows `DOWNLOAD ONLY` / `File uploads: Disabled` / `Seeding: Disabled` / `Torrent payload sent: 0 B`.
 2. Press **Run local test**. A `bloodswarm-localtest.bin` entry appears as `Completed (local test)`, inspector opens, and the banner reports local session.
-3. Inspector tabs Overview/Files/Pieces (Pulse)/Sources/Trackers/Privacy switch; file rows select; Settings toggles persist to `~/.config/bloodswarm/settings.ini`; Privacy page shows discovery preferences OFF/unavailable.
+3. Inspector tabs Overview/Files/Pieces (Pulse)/Sources/Trackers/Privacy switch; file rows select; Settings toggles persist to `~/.config/bloodswarm/settings.ini`; Privacy page shows DHT off by default and PEX/LSD/UPnP unavailable.
 4. Real KDE Wayland window captures are in `docs/` and the session evidence directory.
 
 Real KDE UI + production worker integration (14/14 checks, [`docs/ui-worker-v0.3.0-alpha.1.json`](ui-worker-v0.3.0-alpha.1.json)):

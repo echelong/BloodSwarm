@@ -24,6 +24,10 @@ pub struct Config {
     pub progress_path: str = ""
     pub cancel_path: str = ""
     pub max_peers: u64 = 16
+    /// Explicit per-job opt-in for outbound-only public DHT discovery. Off by
+    /// default; the worker sets it only when the user confirmed a bare hash is
+    /// public and clicked the per-job discovery action.
+    pub allow_public_discovery: bool = false
 }
 
 pub struct Result {
@@ -195,11 +199,14 @@ pub fn fetch(cfg: Config) -> Result needs { bloodswarm.native.NetSys, bloodswarm
     let info_hash_hex = if m.has_v1 { bloodswarm.metainfo.to_hex(m.info_hash_v1[0..20]) } else { bloodswarm.metainfo.to_hex(m.info_hash_v2[0..20]) }
     let peer_id = peer_id_random()
     let tunnel_index = bloodswarm.native.interface_index(cfg.device)
+    let route_fd = bloodswarm.policy.route_events_open()
+    defer { bloodswarm.native.close_fd(route_fd) }
     let candidates: Vec<bloodswarm.tracker.PeerAddr> = []
     let mut_tr_status = ""
     let mut_tr_ok = false
     let mut_tr_ann: u64 = 0
     let mut_tr_err: u64 = 0
+    let mut_used_public_discovery = false
 
     // Direct peer hints from the magnet and caller.
     for i in 0..m.peers.len() {
@@ -211,8 +218,19 @@ pub fn fetch(cfg: Config) -> Result needs { bloodswarm.native.NetSys, bloodswarm
         if endpoint_allowed(pa.ip, cfg.test_mode) { candidates.push(pa) }
     }
 
-    // Trackers: HTTPS required unless allow_http (test harness); UDP is never used.
-    let trackers: Vec<str> = if cfg.trackers.len() > 0 { cfg.trackers.clone() } else { m.trackers.clone() }
+    // Trackers: HTTPS via bound TLS, BEP 15 UDP via bound UDP when the tracker
+    // URL is udp:// (same SO_BINDTODEVICE + source bind + kill switch); plaintext
+    // HTTP stays disabled except in the isolated test harness.
+    let raw_tr: Vec<str> = if cfg.trackers.len() > 0 { cfg.trackers.clone() } else { m.trackers.clone() }
+    // HTTPS tiers are tried first through the bound tunnel. Embedded UDP (BEP 15)
+    // tiers are tried only after non-UDP tiers fail or yield no usable peers.
+    let trackers: Vec<str> = []
+    for pass in 0..2u64 {
+        for rti in 0..raw_tr.len() {
+            let is_u = bloodswarm.tracker.is_udp_url(raw_tr[rti].clone())
+            if (pass == 0 && !is_u) || (pass == 1 && is_u) { trackers.push(raw_tr[rti].clone()) }
+        }
+    }
     for ti in 0..trackers.len() {
         if ti >= 32 { break }
         if path_exists(cfg.cancel_path) {
@@ -223,36 +241,66 @@ pub fn fetch(cfg: Config) -> Result needs { bloodswarm.native.NetSys, bloodswarm
             return res
         }
         let url = trackers[ti]
-        let ub = std.bytes.of_str(url)
-        let is_udp = ub.len() >= 6 && ub[0] == 'u' && ub[1] == 'd' && ub[2] == 'p' && ub[3] == ':' && ub[4] == '/' && ub[5] == '/'
-        if is_udp {
-            mut_tr_err += 1
-            mut_tr_status = "${mask_url(url)}: failed (UDP trackers are unsupported and disabled)"
-            continue
-        }
         let r = bloodswarm.tracker.announce(url.clone(), mut_info_hash, peer_id, 0, META_PIECE_SIZE, "started", cfg.allow_http, cfg.test_mode, cfg.device, local_ip)
-        if r.ok {
+        let line = if r.ok {
             mut_tr_ann += 1
             mut_tr_ok = true
-            mut_tr_status = "${mask_url(url)}: ok (peers ${r.peers.len()})"
             for pi in 0..r.peers.len() {
                 if candidates.len() >= 96 { break }
                 if endpoint_allowed(r.peers[pi].ip, cfg.test_mode) { candidates.push(r.peers[pi].clone()) }
             }
+            "${mask_url(url)}: ok (peers ${r.peers.len()})"
         } else {
             mut_tr_err += 1
-            mut_tr_ok = false
-            mut_tr_status = "${mask_url(url)}: failed (${one_line(r.error)})"
+            "${mask_url(url)}: failed (${one_line(r.error)})"
+        }
+        if mut_tr_status.len() == 0 {
+            mut_tr_status = line.clone()
+        } else if mut_tr_status.len() + line.len() + 2 <= 1800 {
+            mut_tr_status = "${mut_tr_status}; ${line}"
         }
         res.trackers_announced = mut_tr_ann
         res.tracker_errors = mut_tr_err
         res.tracker_status = mut_tr_status.clone()
         write_progress(cfg, 1, "", info_hash_hex.clone(), res.metadata_size, res.metadata_got, 0, 0, res.peers_connected, res.refused_requests, res.forbidden_attempts, res.ignored_extended, res.control_bytes, mut_tr_status.clone(), mut_tr_ok, mut_tr_ann, mut_tr_err, false, start_ms)
     }
+    // Explicit per-job public DHT discovery, only for a confirmed public bare
+    // hash with no usable tracker peers. Off by default and never for private.
+    if candidates.len() == 0 && cfg.allow_public_discovery {
+        let mut_dh: [u8; 20] = [0u8; 20]
+        if m.has_v1 {
+            mut_dh = m.info_hash_v1
+        } else {
+            for i in 0..20u64 { mut_dh[i] = m.info_hash_v2[i] }
+        }
+        let dcfg = bloodswarm.discovery.Config {
+            info_hash: mut_dh, device: cfg.device.clone(),
+            local_ip: bloodswarm.policy.ipv4_text(local_ip), test_mode: cfg.test_mode,
+            is_private: false, max_queries: 24, timeout_ms: 120_000,
+        }
+        let dr = bloodswarm.discovery.lookup(dcfg)
+        mut_used_public_discovery = dr.queries_sent > 0
+        if dr.protection_lost {
+            res.state = 6
+            res.error = dr.error.clone()
+            res.elapsed_ms = now_ms() - start_ms
+            write_progress(cfg, 6, res.error.clone(), info_hash_hex.clone(), res.metadata_size, res.metadata_got, 0, 0, res.peers_connected, res.refused_requests, res.forbidden_attempts, res.ignored_extended, res.control_bytes, mut_tr_status.clone(), mut_tr_ok, mut_tr_ann, mut_tr_err + 1, false, start_ms)
+            return res
+        }
+        for pi in 0..dr.peers.len() {
+            if candidates.len() >= 128 { break }
+            if endpoint_allowed(dr.peers[pi].ip, cfg.test_mode) { candidates.push(dr.peers[pi].clone()) }
+        }
+        let dline = "public DHT discovery via VPN: queries ${dr.queries_sent}, responses ${dr.responses}, nodes ${dr.nodes_seen}, peers ${dr.peers.len()}${if dr.error.len() > 0 { " — " } else { "" }}${dr.error}"
+        if mut_tr_status.len() > 0 { mut_tr_status = "${mut_tr_status}; ${dline}" } else { mut_tr_status = dline.clone() }
+        if dr.queries_sent > 0 { mut_tr_ann += 1 }
+        res.tracker_status = mut_tr_status.clone()
+        write_progress(cfg, 1, "", info_hash_hex.clone(), res.metadata_size, res.metadata_got, 0, 0, res.peers_connected, res.refused_requests, res.forbidden_attempts, res.ignored_extended, res.control_bytes, mut_tr_status.clone(), mut_tr_ok, mut_tr_ann, mut_tr_err, false, start_ms)
+    }
     res.tracker_status = mut_tr_status.clone()
     if candidates.len() == 0 {
         res.state = 3
-        res.error = if mut_tr_err > 0 { "tracker announce failed or returned no usable peers on the bound route" } else { "no usable peers for metadata retrieval" }
+        res.error = if mut_used_public_discovery { "public DHT discovery produced no usable peers on the bound route" } else if mut_tr_err > 0 { "tracker announce failed or returned no usable peers on the bound route" } else { "no usable peers for metadata retrieval" }
         res.elapsed_ms = now_ms() - start_ms
         write_progress(cfg, 3, res.error.clone(), info_hash_hex.clone(), 0, 0, 0, 0, 0, 0, 0, 0, 0, mut_tr_status.clone(), false, mut_tr_ann, mut_tr_err, false, start_ms)
         return res
@@ -272,11 +320,11 @@ pub fn fetch(cfg: Config) -> Result needs { bloodswarm.native.NetSys, bloodswarm
             write_progress(cfg, 5, res.error.clone(), info_hash_hex.clone(), res.metadata_size, res.metadata_got, 0, 0, res.peers_connected, res.refused_requests, res.forbidden_attempts, res.ignored_extended, res.control_bytes, mut_tr_status.clone(), mut_tr_ok, mut_tr_ann, mut_tr_err, false, start_ms)
             return res
         }
-        // Revalidate tunnel before each peer attempt.
+        // Revalidate tunnel before each peer attempt (netlink event or periodic).
         let (tok, terr) = bloodswarm.policy.revalidate_tunnel(cfg.device, local_ip, tunnel_index)
         if !tok {
             res.state = 6
-            res.error = "VPN protection lost: ${terr}; metadata networking stopped"
+            res.error = "VPN lost · Downloads paused — ${terr}; metadata networking stopped"
             res.elapsed_ms = now_ms() - start_ms
             write_progress(cfg, 6, res.error.clone(), info_hash_hex.clone(), res.metadata_size, res.metadata_got, 0, 0, res.peers_connected, res.refused_requests, res.forbidden_attempts, res.ignored_extended, res.control_bytes, mut_tr_status.clone(), mut_tr_ok, mut_tr_ann, mut_tr_err, false, start_ms)
             return res
@@ -355,11 +403,12 @@ pub fn fetch(cfg: Config) -> Result needs { bloodswarm.native.NetSys, bloodswarm
                 write_progress(cfg, 5, res.error.clone(), info_hash_hex.clone(), res.metadata_size, res.metadata_got, 0, 0, res.peers_connected, res.refused_requests, res.forbidden_attempts, res.ignored_extended, res.control_bytes, mut_tr_status.clone(), mut_tr_ok, mut_tr_ann, mut_tr_err, false, start_ms)
                 return res
             }
+            let _ev = bloodswarm.policy.route_events_pending(route_fd)
             let (tok2, terr2) = bloodswarm.policy.revalidate_tunnel(cfg.device, local_ip, tunnel_index)
             if !tok2 {
                 bloodswarm.native.close_fd(mut_pm.fd)
                 res.state = 6
-                res.error = "VPN protection lost: ${terr2}; metadata networking stopped"
+                res.error = "VPN lost · Downloads paused — ${terr2}; metadata networking stopped"
                 res.elapsed_ms = now_ms() - start_ms
                 res.control_bytes = mut_ws.control_bytes
                 res.forbidden_attempts = mut_ws.forbidden_attempts
@@ -515,7 +564,18 @@ pub fn fetch(cfg: Config) -> Result needs { bloodswarm.native.NetSys, bloodswarm
                         bloodswarm.metainfo.wrap_metadata(infocopy.view_of(), trackers_for_wrap)?
                     } catch { _ => { mut_peer_err = "could not wrap metadata dictionary"; mut_peer_done = true; break } }
                     // Parse the resulting torrent to validate structure and piece hashes.
-                    let parse_res = try { bloodswarm.metainfo.parse(move wrapped.clone())?; true } catch { e => { mut_peer_err = "torrent metadata rejected: ${bloodswarm.metainfo.MetaError.text(e)}"; false } }
+                    let mut_parsed_private = false
+                    let parse_res = try {
+                        let pt = bloodswarm.metainfo.parse(move wrapped.clone())?
+                        if pt.is_private { mut_parsed_private = true }
+                        true
+                    } catch { e => { mut_peer_err = "torrent metadata rejected: ${bloodswarm.metainfo.MetaError.text(e)}"; false } }
+                    if parse_res && mut_parsed_private && mut_used_public_discovery {
+                        // BEP 27: private metadata may not be accepted after public discovery.
+                        mut_peer_err = "private torrent metadata received after public discovery; rejected under BEP 27"
+                        mut_peer_done = true
+                        break
+                    }
                     if !parse_res {
                         // Hybrid/pure-v2 metadata fetched via BEP 9 lacks top-level piece layers.
                         mut_peer_err = if m.has_v2 && m.has_v1 { "hybrid magnet metadata lacks piece layers; use the .torrent file for hybrid validation" } else if m.has_v2 { "v2-only magnet metadata lacks piece layers; use the .torrent file" } else { mut_peer_err }

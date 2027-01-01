@@ -125,9 +125,11 @@ priv fn hex_u64(s: str) -> (bool, u64) {
     (true, v)
 }
 
-/// True when a device carries a full IPv4 default-route policy:
-/// mask 0 default route, or both 0.0.0.0/1 and 128.0.0.0/1 routes (def1).
-pub fn tunnel_has_full_route(device: str) -> bool needs { std.sys.Fs } {
+/// True when a device carries a full IPv4 default-route policy in the main
+/// table: mask 0 default route, or both 0.0.0.0/1 and 128.0.0.0/1 (def1).
+/// /proc/net/route only shows the main table, so policy-routed VPNs are
+/// validated separately by effective route lookup.
+priv fn main_table_has_full_route(device: str) -> bool needs { std.sys.Fs } {
     let txt = read_text_limited("/proc/net/route", 65_536)
     let b = std.bytes.of_str(txt)
     let mut_default = false
@@ -154,6 +156,168 @@ pub fn tunnel_has_full_route(device: str) -> bool needs { std.sys.Fs } {
         }
     }
     mut_default || (mut_half0 && mut_half1)
+}
+
+priv fn token_after(out: str, key: str) -> str {
+    let b = std.bytes.of_str(out)
+    let k = std.bytes.of_str(key)
+    if k.len() == 0 || b.len() < k.len() { return "" }
+    let i: u64 = 0
+    while i + k.len() <= b.len() {
+        let mut_ok = true
+        for j in 0..k.len() {
+            if b[i + j] != k[j] { mut_ok = false }
+        }
+        if mut_ok {
+            let p = i + k.len()
+            while p < b.len() && is_space(b[p]) { p += 1 }
+            let s = p
+            while p < b.len() && !is_space(b[p]) && b[p] != '\n' { p += 1 }
+            if p > s { return std.text.from_utf8_lossy(b[s..p]) }
+            return ""
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn route_get_dev(args: Vec<str>) -> str needs { std.sys.Process } {
+    let (ok, out) = run_out("ip", args)
+    if !ok || out.len() == 0 { return "" }
+    token_after(out, " dev ")
+}
+
+priv fn lookup_uses_device(device: str, dest: str, oif: str, from_ip: str) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = []
+    args.push("-4")
+    args.push("route")
+    args.push("get")
+    args.push(dest.clone())
+    if oif.len() > 0 {
+        args.push("oif")
+        args.push(oif.clone())
+    }
+    if from_ip.len() > 0 {
+        args.push("from")
+        args.push(from_ip.clone())
+    }
+    route_get_dev(args) == device
+}
+
+/// True when a table consulted by the current IPv4 rules contains a default or
+/// def1 route via `device`. A default route in an unused table is ignored.
+priv fn consulted_table_has_tunnel_default(device: str) -> bool needs { std.sys.Process } {
+    let (rok, rules) = run_out("ip", rule_args())
+    if !rok { return false }
+    let tables = consulted_tables(rules)
+    for i in 0..tables.len() {
+        if table_has_full_route(tables[i], device) { return true }
+    }
+    false
+}
+
+priv fn rule_args() -> Vec<str> {
+    let args: Vec<str> = []
+    args.push("-4")
+    args.push("rule")
+    args.push("show")
+    args
+}
+
+priv fn consulted_tables(rules: str) -> Vec<str> {
+    let tables: Vec<str> = []
+    let b = std.bytes.of_str(rules)
+    let start: u64 = 0
+    for i in 0..b.len() + 1u64 {
+        if i == b.len() || b[i] == '\n' {
+            if i > start {
+                let line = std.text.from_utf8_lossy(b[start..i])
+                let t = token_after(line, " lookup ")
+                if t.len() > 0 {
+                    let mut_seen = false
+                    for k in 0..tables.len() { if tables[k] == t { mut_seen = true } }
+                    if !mut_seen { tables.push(t.clone()) }
+                }
+            }
+            start = i + 1
+        }
+    }
+    tables
+}
+
+priv fn table_has_full_route(table: str, device: str) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = []
+    args.push("-4")
+    args.push("route")
+    args.push("show")
+    args.push("table")
+    args.push(table.clone())
+    let (ok, out) = run_out("ip", args)
+    if !ok { return false }
+    let mut_default = false
+    let mut_half0 = false
+    let mut_half1 = false
+    let b = std.bytes.of_str(out)
+    let start: u64 = 0
+    for i in 0..b.len() + 1u64 {
+        if i == b.len() || b[i] == '\n' {
+            if i > start {
+                let line = std.text.from_utf8_lossy(b[start..i])
+                if contains(line, " dev ") && token_after(line, " dev ") == device {
+                    if contains(line, "default") { mut_default = true }
+                    if contains(line, "0.0.0.0/1") { mut_half0 = true }
+                    if contains(line, "128.0.0.0/1") { mut_half1 = true }
+                }
+            }
+            start = i + 1
+        }
+    }
+    mut_default || (mut_half0 && mut_half1)
+}
+
+priv fn ipv6_default_leaks(device: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let disabled = read_text_limited("/proc/sys/net/ipv6/conf/all/disable_ipv6", 8)
+    if contains(disabled, "1") { return false }
+    let args: Vec<str> = []
+    args.push("-6")
+    args.push("route")
+    args.push("get")
+    args.push("2001:4860:4860::8888")
+    let dev = route_get_dev(args)
+    if dev.len() == 0 { return false }
+    if dev == device { return false }
+    let kind = interface_kind(dev)
+    // Ethernet/Wi-Fi/bridge IPv6 defaults are physical leak paths.
+    if kind == "ethernet" || kind == "wifi" || kind == "bridge" { return true }
+    // If IPv6 follows the unprotected main-table IPv4 default interface, refuse.
+    let phys = default_route_iface()
+    if phys.len() > 0 && dev == phys && phys != device { return true }
+    // Companion VPN tunnels and non-physical sinks such as a dummy IPv6
+    // interface are not treated as Ethernet leaks. BloodSwarm itself is IPv4-only.
+    false
+}
+
+/// Validate full-tunnel routing for the selected interface.
+/// Accepts a main-table default/def1 route, or Linux policy routing whose
+/// effective lookups for this application egress the selected tunnel.
+/// A default route that exists only in an unused table is not enough.
+pub fn tunnel_has_full_route(device: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    tunnel_has_full_route_from(device, "")
+}
+
+pub fn tunnel_has_full_route_from(device: str, local_ip: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if device.len() == 0 { return false }
+    if ipv6_default_leaks(device) { return false }
+    let main_ok = main_table_has_full_route(device)
+    let policy_ok = consulted_table_has_tunnel_default(device)
+    if !main_ok && !policy_ok { return false }
+    // Effective routing for BloodSwarm sockets: unbound, device-bound and
+    // source-bound lookups must all egress the selected tunnel.
+    if !lookup_uses_device(device, "1.1.1.1", "", "") { return false }
+    if !lookup_uses_device(device, "1.1.1.1", device, "") { return false }
+    if local_ip.len() > 0 && !lookup_uses_device(device, "1.1.1.1", "", local_ip) { return false }
+    if !lookup_uses_device(device, "8.8.8.8", device, local_ip) { return false }
+    true
 }
 
 /// Classify `ip -d link show` output. Genuine VPN tunnel types are wireguard,
@@ -313,6 +477,117 @@ pub fn parse_ipv4_text(s: str) -> (bool, [u8; 4]) {
     (oct == 4, ip)
 }
 
+/// Parse every dotted-quad IPv4 address in a text blob, in order, without
+/// duplicates. Used for `resolvectl dns <device>` per-link resolver discovery.
+pub fn parse_ipv4_addrs(s: str) -> Vec<[u8; 4]> {
+    let out: Vec<[u8; 4]> = []
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    let mut_i: u64 = 0
+    while mut_i < n {
+        let c = b[mut_i]
+        let starts = (c >= '0' && c <= '9') && (mut_i == 0 || !((b[mut_i - 1] >= '0' && b[mut_i - 1] <= '9') || b[mut_i - 1] == '.' || b[mut_i - 1] == ':'))
+        if starts {
+            let st = mut_i
+            let mut_end = mut_i
+            while mut_end < n {
+                let d = b[mut_end]
+                if (d >= '0' && d <= '9') || d == '.' { mut_end += 1 } else { break }
+            }
+            if mut_end > st && mut_end - st <= 15 {
+                let tok = std.text.from_utf8_lossy(b[st..mut_end])
+                let (ok, ip) = parse_ipv4_text(tok.clone())
+                if ok {
+                    let mut_dots = 0u64
+                    for k in 0..tok.len() { if std.bytes.of_str(tok.clone())[k] == '.' { mut_dots += 1 } }
+                    if mut_dots == 3 {
+                        let mut_dup = false
+                        for k in 0..out.len() {
+                            if out[k][0] == ip[0] && out[k][1] == ip[1] && out[k][2] == ip[2] && out[k][3] == ip[3] { mut_dup = true }
+                        }
+                        if !mut_dup { out.push(ip) }
+                    }
+                }
+            }
+            mut_i = mut_end
+        } else {
+            mut_i += 1
+        }
+    }
+    out
+}
+
+/// Per-link DNS servers learned from systemd-resolved for the selected tunnel.
+/// This never returns the global stub 127.0.0.53 or the main interface resolver.
+pub fn tunnel_dns_servers(device: str) -> Vec<[u8; 4]> needs { std.sys.Process } {
+    let out: Vec<[u8; 4]> = []
+    if device.len() == 0 || device.len() > 32 { return out }
+    let args: Vec<str> = []
+    args.push("dns")
+    args.push(device.clone())
+    let (ok, out_txt) = run_out("resolvectl", args)
+    if !ok || out_txt.len() == 0 { return out }
+    let got = parse_ipv4_addrs(out_txt)
+    for i in 0..got.len() {
+        if got[i][0] == 127 { continue }
+        out.push(got[i])
+    }
+    out
+}
+
+pub struct TunnelStatus {
+    pub interface: str = ""
+    pub protocol: str = ""
+    pub routing: str = "unverified"
+    pub kill_switch: str = "unverified"
+    pub dns: str = "unverified"
+    pub detail: str = ""
+}
+
+/// Honest status snapshot for the VPN page. Values are measured from the live
+/// interface, routing tables and bind checks; nothing is inferred from a name.
+pub fn inspect_tunnel(name: str) -> TunnelStatus needs { std.sys.Process, std.sys.Fs, bloodswarm.native.NetSys } {
+    let st = TunnelStatus { interface: name.clone() }
+    if name.len() == 0 {
+        st.protocol = "none"
+        st.routing = "blocked"
+        st.kill_switch = "blocked"
+        st.dns = "blocked"
+        st.detail = "no tunnel selected"
+        return st
+    }
+    st.protocol = interface_kind(name)
+    let (ok, ip, err) = validate_tunnel(name, "")
+    if ok {
+        st.routing = "verified"
+        st.kill_switch = "verified"
+        let resolv = read_text_limited("/etc/resolv.conf", 16_384)
+        let ns = parse_ipv4_addrs(resolv)
+        let mut_stub = ns.len() == 0
+        for i in 0..ns.len() { if ns[i][0] == 127 { mut_stub = true } }
+        if !mut_stub {
+            st.dns = "verified"
+            st.detail = "Tunnel validated. Resolver in /etc/resolv.conf is non-local and DNS sockets are bound to ${name}."
+        } else {
+            let link_dns = tunnel_dns_servers(name.clone())
+            if link_dns.len() > 0 {
+                st.dns = "verified"
+                st.detail = "Tunnel validated. Local DNS stub detected; per-link resolver(s) for ${name} are used directly through a bound UDP socket."
+            } else {
+                st.dns = "blocked"
+                st.detail = "Tunnel validated, but the local DNS stub has no per-link resolver for ${name}; safe DNS resolution is unavailable."
+            }
+        }
+        let _ = ip
+    } else {
+        st.routing = "blocked"
+        st.kill_switch = "blocked"
+        st.dns = "blocked"
+        st.detail = err
+    }
+    st
+}
+
 /// Full production validation of a candidate tunnel interface.
 /// Returns (ok, ipv4, error). Error is "" on success.
 pub fn validate_tunnel(name: str, local_ip_hint: str) -> (bool, [u8; 4], str) needs { std.sys.Process, std.sys.Fs, bloodswarm.native.NetSys } {
@@ -341,7 +616,7 @@ pub fn validate_tunnel(name: str, local_ip_hint: str) -> (bool, [u8; 4], str) ne
             return (false, ip, "local address does not match the selected interface")
         }
     }
-    if !tunnel_has_full_route(name) {
+    if !tunnel_has_full_route_from(name, ipv4_text(ip)) {
         return (false, ip, "selected tunnel ${name} does not carry a full default route; split-tunnel fallback is refused")
     }
     let fd = try { bloodswarm.native.tcp_socket()? } catch { _ => return (false, ip, "could not create a policy test socket") }
@@ -366,9 +641,9 @@ pub fn validate_tunnel(name: str, local_ip_hint: str) -> (bool, [u8; 4], str) ne
 /// `expected_index` is the ifindex captured at start; a replacement interface
 /// gets a new index and fails this check.
 pub fn revalidate_tunnel(name: str, expected_ip: [u8; 4], expected_index: u32) -> (bool, str) needs { std.sys.Process, std.sys.Fs, bloodswarm.native.NetSys } {
-    if !interface_exists(name) { return (false, "tunnel interface ${name} was removed") }
+    if !interface_exists(name) { return (false, "tunnel interface ${name} was removed or replaced") }
     let idx = bloodswarm.native.interface_index(name)
-    if idx == 0 { return (false, "tunnel interface ${name} was removed") }
+    if idx == 0 { return (false, "tunnel interface ${name} was removed or replaced") }
     if expected_index != 0 && idx != expected_index {
         return (false, "tunnel interface ${name} identity changed (replaced)")
     }
@@ -378,6 +653,31 @@ pub fn revalidate_tunnel(name: str, expected_ip: [u8; 4], expected_index: u32) -
         return (false, "tunnel interface address changed")
     }
     (true, "")
+}
+
+/// Open a netlink route-event socket subscribed to link, IPv4 address, IPv4
+/// route and IPv4 policy-rule changes. Returns -1 when unavailable (periodic
+/// revalidation still applies as the fallback).
+pub fn route_events_open() -> i32 needs { bloodswarm.native.NetSys } {
+    let fd = try { bloodswarm.native.NetSys.socket(16, 2 | 524288, 0)? } catch { _ => return -1 }
+    // sockaddr_nl: family=AF_NETLINK(16), pad=0, pid=0 (kernel assigns),
+    // groups = LINK(1)|IPV4_IFADDR(16)|IPV4_ROUTE(64)|IPV4_RULE(128) = 209.
+    let a = bloodswarm.native.SockAddr { family: 16u16, port: 0u16, in4: [0, 0, 0, 0], addr: [209, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], scope: 0u32 }
+    let ok = try { let _ = bloodswarm.native.NetSys.bind(fd, a, 12u32)?; true } catch { _ => false }
+    if !ok {
+        bloodswarm.native.close_fd(fd)
+        return -1
+    }
+    fd
+}
+
+/// Non-blocking check for one pending route/link/address/rule event.
+pub fn route_events_pending(fd: i32) -> bool needs { bloodswarm.native.NetSys } {
+    if fd < 0 { return false }
+    if !bloodswarm.native.wait_fd(fd, bloodswarm.native.POLLIN, 0) { return false }
+    let buf = Vec.filled(8192, 0u8)
+    let n = try { bloodswarm.native.NetSys.recv(fd, mut buf[0..8192], 8192, 64)? } catch { _ => 0i64 }
+    n > 0
 }
 
 /// Candidate interfaces for the Choose VPN screen: all up interfaces except lo,

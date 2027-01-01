@@ -534,7 +534,10 @@ pub fn parse(move data: Vec<u8>) -> Torrent needs { bloodswarm.native.CryptoSys 
     let pl_i = try { bloodswarm.bencode.Doc.get_int(doc, info_idx, "piece length")? } catch { _ => fail .BadPieceLength }
     if pl_i <= 0 { fail .BadPieceLength }
     let pl = pl_i.to_u64()
-    if pl < MIN_PIECE_LENGTH || pl > MAX_PIECE_LENGTH || (pl & (pl - 1)) != 0 { fail .BadPieceLength }
+    // BEP 3 v1 permits non-power-of-two piece lengths within the safe bounds.
+    // BEP 52 (pure v2 and hybrid) still requires a power of two; that stricter
+    // check is applied after the format flags are known below.
+    if pl < MIN_PIECE_LENGTH || pl > MAX_PIECE_LENGTH { fail .BadPieceLength }
     t.piece_length = pl
 
     // Private flag (BEP 27)
@@ -602,6 +605,7 @@ pub fn parse(move data: Vec<u8>) -> Torrent needs { bloodswarm.native.CryptoSys 
     if has_v2 && (meta_v2 != 2 || tree_idx == .None) { fail .BadV2 }
     let has_v1 = pieces_idx != .None
     if !has_v1 && !has_v2 { fail .MissingInfo }
+    if has_v2 && (pl & (pl - 1)) != 0 { fail .BadPieceLength }
     if has_v2 {
         t.has_v2 = true
         t.info_hash_v2 = sha256_of(bloodswarm.bencode.Doc.raw(doc, info_idx))
@@ -873,18 +877,23 @@ pub fn parse_magnet(uri: str) -> Magnet fails { MetaError } {
                             match after_prefix(val, "urn:btih:") {
                                 .Some(rest) => {
                                     let rb = std.bytes.of_str(rest)
+                                    let mut_hv: [u8; 20] = [0u8; 20]
                                     if rb.len() == 40 {
                                         let hx = hex_bytes(rest)?
                                         if hx.len() != 20 { fail .BadMagnet }
-                                        m.has_v1 = true
-                                        m.info_hash_v1 = arr20(hx.view_of())
+                                        mut_hv = arr20(hx.view_of())
                                     } else if rb.len() == 32 {
                                         let bs = base32_bytes(rest)?
                                         if bs.len() != 20 { fail .BadMagnet }
-                                        m.has_v1 = true
-                                        m.info_hash_v1 = arr20(bs.view_of())
+                                        mut_hv = arr20(bs.view_of())
                                     } else {
                                         fail .BadMagnet
+                                    }
+                                    if m.has_v1 {
+                                        for k in 0..20u64 { if m.info_hash_v1[k] != mut_hv[k] { fail .BadMagnet } }
+                                    } else {
+                                        m.has_v1 = true
+                                        m.info_hash_v1 = mut_hv
                                     }
                                 }
                                 .None => {}
@@ -894,8 +903,13 @@ pub fn parse_magnet(uri: str) -> Magnet fails { MetaError } {
                                     if rest.len() != 64 { fail .BadMagnet }
                                     let hx = hex_bytes(rest)?
                                     if hx.len() != 32 { fail .BadMagnet }
-                                    m.has_v2 = true
-                                    m.info_hash_v2 = arr32(hx.view_of())
+                                    let mut_hv2 = arr32(hx.view_of())
+                                    if m.has_v2 {
+                                        for k in 0..32u64 { if m.info_hash_v2[k] != mut_hv2[k] { fail .BadMagnet } }
+                                    } else {
+                                        m.has_v2 = true
+                                        m.info_hash_v2 = mut_hv2
+                                    }
                                 }
                                 .None => {}
                             }
@@ -938,6 +952,111 @@ pub fn parse_magnet(uri: str) -> Magnet fails { MetaError } {
     }
     if !m.has_v1 && !m.has_v2 { fail .BadMagnet }
     m
+}
+
+/// Normalize and parse a user-entered magnet URI or a bare info hash.
+/// Accepts:
+///   * v1 40-character hex and 32-character Base32 info hashes
+///   * v2 64-character SHA-256 hex info hashes and 1220-prefixed hex multihashes
+///   * standard btih / btmh / hybrid magnets
+/// Outer and embedded ASCII whitespace is removed from bare hashes; hex case is
+/// normalized; conflicting duplicate identifiers are rejected.
+pub fn parse_hash_or_magnet(text: str) -> Magnet fails { MetaError } {
+    let raw = std.bytes.of_str(text)
+    if raw.len() == 0 || raw.len() > 8192 { fail .BadMagnet }
+    // Trim outer ASCII whitespace.
+    let s0: u64 = 0
+    let mut_e0 = raw.len()
+    while s0 < mut_e0 && (raw[s0] == ' ' || raw[s0] == '\t' || raw[s0] == '\r' || raw[s0] == '\n') { s0 += 1 }
+    while mut_e0 > s0 && (raw[mut_e0 - 1] == ' ' || raw[mut_e0 - 1] == '\t' || raw[mut_e0 - 1] == '\r' || raw[mut_e0 - 1] == '\n') { mut_e0 -= 1 }
+    if mut_e0 <= s0 { fail .BadMagnet }
+    // Magnet prefix is case-insensitive; normalize it and parse as a magnet.
+    if mut_e0 - s0 >= 7 {
+        let pre = std.bytes.of_str("magnet:")
+        let mut_m = true
+        for k in 0..7u64 {
+            let c = raw[s0 + k]
+            let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+            if lc != pre[k] { mut_m = false }
+        }
+        if mut_m {
+            if mut_e0 - s0 < 8 || raw[s0 + 7] != '?' { fail .BadMagnet }
+            let rest = std.text.from_utf8_lossy(raw[s0 + 7..mut_e0])
+            let norm = "magnet:${rest}"
+            let m = parse_magnet(norm)?
+            return m
+        }
+    }
+    // Bare hash: remove all ASCII whitespace.
+    let clean = std.bytes.Bytes.new()
+    for i in s0..mut_e0 {
+        let c = raw[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { continue }
+        clean.push_byte(c)
+    }
+    let cv = std.bytes.Bytes.into_vec(move clean)
+    let cs = std.text.from_utf8_lossy(cv.view_of())
+    let cb = std.bytes.of_str(cs.clone())
+    let m = Magnet { raw: cs.clone() }
+    if cb.len() == 40 {
+        let hx = hex_bytes(cs)?
+        if hx.len() != 20 { fail .BadMagnet }
+        m.has_v1 = true
+        m.info_hash_v1 = arr20(hx.view_of())
+        return m
+    }
+    if cb.len() == 32 {
+        let bs = base32_bytes(cs)?
+        if bs.len() != 20 { fail .BadMagnet }
+        m.has_v1 = true
+        m.info_hash_v1 = arr20(bs.view_of())
+        return m
+    }
+    if cb.len() == 64 {
+        let hx = hex_bytes(cs)?
+        if hx.len() != 32 { fail .BadMagnet }
+        m.has_v2 = true
+        m.info_hash_v2 = arr32(hx.view_of())
+        return m
+    }
+    if cb.len() == 68 {
+        if cb[0] != '1' || cb[1] != '2' || cb[2] != '2' || cb[3] != '0' { fail .BadMagnet }
+        let rest = std.text.from_utf8_lossy(cb[4..68])
+        let hx = hex_bytes(rest)?
+        if hx.len() != 32 { fail .BadMagnet }
+        m.has_v2 = true
+        m.info_hash_v2 = arr32(hx.view_of())
+        return m
+    }
+    fail .BadMagnet
+}
+
+/// Check whether a job's canonical identities overlap the supplied identity.
+/// Legacy jobs without hash_v1/hash_v2 fall back to info_hash. Used by the UI
+/// to reject duplicate hash/magnet pastes across pending, partial and completed jobs.
+pub fn job_identity_matches(job_hash_v1: str, job_hash_v2: str, job_info_hash: str, v1: str, v2: str) -> bool {
+    if v1.len() > 0 {
+        if job_hash_v1 == v1 { return true }
+        if job_hash_v1.len() == 0 && job_hash_v2.len() == 0 && job_info_hash == v1 { return true }
+    }
+    if v2.len() > 0 {
+        if job_hash_v2 == v2 { return true }
+        if job_hash_v1.len() == 0 && job_hash_v2.len() == 0 && job_info_hash == v2 { return true }
+    }
+    false
+}
+
+/// Verify a parsed torrent contains every supplied identity hash (v1 and/or v2).
+pub fn torrent_matches_identities(t: Torrent, v1: str, v2: str) -> bool {
+    if v1.len() > 0 {
+        if !t.has_v1 { return false }
+        if to_hex(t.info_hash_v1[0..20]) != v1 { return false }
+    }
+    if v2.len() > 0 {
+        if !t.has_v2 { return false }
+        if to_hex(t.info_hash_v2[0..32]) != v2 { return false }
+    }
+    true
 }
 
 // ---- BEP 9 metadata helpers ----
@@ -983,7 +1102,9 @@ pub fn wrap_metadata(info_bytes: [u8], trackers: Vec<str>) -> Vec<u8> fails { bl
 pub fn build_torrent(name: str, piece_length: u64, files: Vec<BuildFile>, hybrid: bool) -> Vec<u8> needs { bloodswarm.native.CryptoSys } fails { MetaError, bloodswarm.bencode.Error } {
     if !safe_component(name) { fail .BadName }
     if files.len() == 0 || files.len() > MAX_FILES { fail .BadFiles }
-    if piece_length < MIN_PIECE_LENGTH || piece_length > MAX_PIECE_LENGTH || (piece_length & (piece_length - 1)) != 0 { fail .BadPieceLength }
+    if piece_length < MIN_PIECE_LENGTH || piece_length > MAX_PIECE_LENGTH { fail .BadPieceLength }
+    // v1 permits non-power-of-two piece lengths; v2/hybrid keep BEP 52 limits.
+    if hybrid && (piece_length & (piece_length - 1)) != 0 { fail .BadPieceLength }
     if hybrid && files.len() != 1 { fail .Unsupported }
     let single = files.len() == 1 && files[0].name == name
     for i in 0..files.len() {

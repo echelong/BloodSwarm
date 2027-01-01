@@ -24,6 +24,8 @@ pub struct Request {
     pub test_mode: bool = false
     pub allow_http: bool = false
     pub allow_private: bool = false
+    pub discovery: bool = false
+    pub public_confirmed: bool = false
 }
 
 priv fn b01(x: bool) -> str { if x { "1" } else { "0" } }
@@ -107,7 +109,9 @@ priv fn parse_request(text: str) -> Request {
                         if r.trackers.len() < 64 && val.len() > 0 { r.trackers.push(val.clone()) }
                     } else if key == "test_mode" { r.test_mode = val == "1"
                     } else if key == "allow_http" { r.allow_http = val == "1"
-                    } else if key == "allow_private" { r.allow_private = val == "1" }
+                    } else if key == "allow_private" { r.allow_private = val == "1"
+                    } else if key == "discovery" { r.discovery = val == "1"
+                    } else if key == "public_confirmed" { r.public_confirmed = val == "1" }
                 }
             }
             start = i + 1
@@ -128,10 +132,7 @@ priv fn parse_dec(s: str) -> u64 {
 }
 
 priv fn digit_byte(s: str, ix: u64) -> u8 {
-    let b = std.bytes.of_str(s)
-    if ix >= b.len() { return 0 }
-    let c = b[ix]
-    if c >= '0' && c <= '9' { (c - '0') } else { 0u8 }
+    bloodswarm.storage.selection_item(s, ix)
 }
 
 struct MonitorArgs {
@@ -196,10 +197,19 @@ priv fn run_metadata(req: Request, dir: str, status_path: str, cancel_path: str)
     } }
     let mut_tr: Vec<str> = []
     for i in 0..m.trackers.len() { mut_tr.push(m.trackers[i].clone()) }
+    // Optional user-supplied trackers from the worker request, deduplicated.
+    for i in 0..req.trackers.len() {
+        let mut_dup = false
+        for k in 0..mut_tr.len() { if mut_tr[k] == req.trackers[i] { mut_dup = true } }
+        if !mut_dup && mut_tr.len() < 64 { mut_tr.push(req.trackers[i].clone()) }
+    }
     let test_ok = req.test_mode && test_policy_allowed()
     let policy = bloodswarm.engine.Policy { test_mode: test_ok, device: req.device.clone(), local_ip: req.local_ip.clone(), allow_http: req.allow_http && test_ok, allow_private: req.allow_private && test_ok }
     let _ = policy
-    let cfg = bloodswarm.metadata.Config { magnet: m, device: req.device.clone(), local_ip: req.local_ip.clone(), test_mode: test_ok, allow_http: req.allow_http && test_ok, allow_private: req.allow_private && test_ok, trackers: mut_tr, progress_path: status_path.clone(), cancel_path: cancel_path.clone() }
+    // Public DHT discovery requires both the explicit per-job request and the
+    // user's confirmation that the bare hash is public.
+    let allow_discovery = req.discovery && req.public_confirmed
+    let cfg = bloodswarm.metadata.Config { magnet: m, device: req.device.clone(), local_ip: req.local_ip.clone(), test_mode: test_ok, allow_http: req.allow_http && test_ok, allow_private: req.allow_private && test_ok, trackers: mut_tr, progress_path: status_path.clone(), cancel_path: cancel_path.clone(), allow_public_discovery: allow_discovery }
     let r = bloodswarm.metadata.fetch(cfg)
     if r.ok {
         let fetched = "${dir}/fetched.torrent"

@@ -1,0 +1,13 @@
+/// Request-pipeline cap tests. The cap is derived from measured peer bytes/second
+/// and must stay large enough for a fast peer while still bounding a slow link.
+namespace bloodswarm.enginepipeline
+
+test "pipeline cap uses bytes per second and fills a fast link" {
+    // 24 kB/s soak: about five seconds of 16 KiB blocks is 7 outstanding requests.
+    assert bloodswarm.engine.pipeline_cap_for_bps(24_000) == 7
+    // 4 MB/s and uncapped LAN rates must be allowed to use the full pipeline.
+    assert bloodswarm.engine.pipeline_cap_for_bps(4_000_000) == 64
+    assert bloodswarm.engine.pipeline_cap_for_bps(12_000_000) == 64
+    // Very slow peers keep the floor of 4 so a transfer can still start.
+    assert bloodswarm.engine.pipeline_cap_for_bps(1_000) == 4
+}

@@ -187,15 +187,34 @@ priv fn read_resolv_nameserver(path: str) -> [u8; 4] needs { std.sys.Fs } {
     out
 }
 
-/// Bound DNS: send one A query (never AAAA) on a UDP socket bound to the selected
-/// device and local address. No unbound system lookup is made. In isolated test
-/// mode the resolver file path can be overridden with BLOODSWARM_TEST_RESOLV_CONF,
-/// but the query still travels over the bound tunnel socket.
-priv fn resolve_bound(host: str, device: str, local_ip: [u8; 4], resolv_path: str) -> Vec<[u8; 4]> needs { bloodswarm.native.NetSys, std.sys.Fs } {
+/// Choose safe resolvers for a bound lookup. A non-local resolver from
+/// /etc/resolv.conf is used directly. When /etc/resolv.conf is the local
+/// systemd-resolved stub (127.0.0.53), the per-link resolver for the selected
+/// tunnel is discovered with `resolvectl dns <device>` and queried directly
+/// through a socket bound to the tunnel. No unbound lookup is ever made.
+priv fn bound_dns_servers(host: str, device: str, resolv_path: str, test_mode: bool) -> Vec<[u8; 4]> needs { bloodswarm.native.NetSys, std.sys.Fs, std.sys.Process } {
     let out: Vec<[u8; 4]> = []
-    let ns = read_resolv_nameserver(resolv_path)
-    if ns[0] == 0 && ns[1] == 0 && ns[2] == 0 && ns[3] == 0 { return out }
     if host.len() == 0 || host.len() > 253 { return out }
+    let ns = read_resolv_nameserver(resolv_path)
+    let has_ns = !(ns[0] == 0 && ns[1] == 0 && ns[2] == 0 && ns[3] == 0)
+    let is_loop = has_ns && ns[0] == 127
+    if test_mode {
+        if has_ns && !is_loop { out.push(ns) }
+        return out
+    }
+    if has_ns && !is_loop {
+        out.push(ns)
+        return out
+    }
+    let link = bloodswarm.policy.tunnel_dns_servers(device)
+    for i in 0..link.len() { out.push(link[i]) }
+    out
+}
+
+/// One A-only DNS query on a UDP socket bound to device + local_ip and
+/// connected to ns:53. Returns the A records (never AAAA).
+priv fn query_dns_a(host: str, ns: [u8; 4], device: str, local_ip: [u8; 4]) -> Vec<[u8; 4]> needs { bloodswarm.native.NetSys } {
+    let out: Vec<[u8; 4]> = []
     let idb = [0u8; 2]
     let _ = try { bloodswarm.native.fill_random(mut idb[0..2])?; true } catch { _ => false }
     let q = std.bytes.Bytes.new()
@@ -285,6 +304,39 @@ priv fn resolve_bound(host: str, device: str, local_ip: [u8; 4], resolv_path: st
     out
 }
 
+/// Bound DNS resolution: A-only queries on UDP sockets bound to the selected
+/// device and local address. Tries each safe resolver in order.
+priv fn resolve_bound(host: str, device: str, local_ip: [u8; 4], resolv_path: str, test_mode: bool) -> Vec<[u8; 4]> needs { bloodswarm.native.NetSys, std.sys.Fs, std.sys.Process } {
+    let out: Vec<[u8; 4]> = []
+    let servers = bound_dns_servers(host.clone(), device.clone(), resolv_path, test_mode)
+    for si in 0..servers.len() {
+        let got = query_dns_a(host.clone(), servers[si], device.clone(), local_ip)
+        for i in 0..got.len() {
+            let mut_dup = false
+            for k in 0..out.len() {
+                if out[k][0] == got[i][0] && out[k][1] == got[i][1] && out[k][2] == got[i][2] && out[k][3] == got[i][3] { mut_dup = true }
+            }
+            if !mut_dup { out.push(got[i]) }
+        }
+        if out.len() > 0 { return out }
+    }
+    out
+}
+
+/// Public bound hostname resolver used by DHT bootstrap discovery. Same
+/// rules as tracker lookups: A-only, bound UDP socket, per-link tunnel resolver
+/// when /etc/resolv.conf is the local stub. Never uses an unbound lookup.
+pub fn resolve_host_bound(host: str, device: str, local_ip_text: str, test_mode: bool) -> Vec<[u8; 4]> needs { bloodswarm.native.NetSys, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let (ok_ip, lip) = parse_ipv4(local_ip_text)
+    if !ok_ip { return Vec.new_linear<[u8; 4]>() }
+    let resolv_path = if test_mode {
+        try { std.os.env("BLOODSWARM_TEST_RESOLV_CONF")? } catch { _ => "/etc/resolv.conf" }
+    } else {
+        "/etc/resolv.conf"
+    }
+    resolve_bound(host, device, lip, resolv_path, test_mode)
+}
+
 priv fn extract_body(resp: Vec<u8>) -> (bool, i32, Vec<u8>) {
     let empty: Vec<u8> = []
     let sep = find_sub(resp.view_of(), "\r\n\r\n", 0)
@@ -328,7 +380,7 @@ priv fn extract_body(resp: Vec<u8>) -> (bool, i32, Vec<u8>) {
 priv fn fetch_http(fd: i32, host: str, path: str) -> (bool, Vec<u8>) needs { bloodswarm.native.NetSys } {
     let empty: Vec<u8> = []
     let req = std.bytes.Bytes.new()
-    req.push_str("GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: BloodSwarm/0.3.0-alpha.1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+    req.push_str("GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: BloodSwarm/0.3.0-alpha.2\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
     let rv = std.bytes.Bytes.into_vec(move req)
     let sent = try { bloodswarm.native.send_all(fd, rv.view_of())?; true } catch { _ => false }
     if !sent { return (false, empty) }
@@ -352,7 +404,7 @@ priv fn fetch_https(fd: i32, host: str, port: u16, path: str) -> (bool, Vec<u8>)
     let conn = try { bloodswarm.native.tls_connect(fd, host, port)? } catch { _ => return (false, empty) }
     defer { bloodswarm.native.tls_close(conn) }
     let req = std.bytes.Bytes.new()
-    req.push_str("GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: BloodSwarm/0.3.0-alpha.1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+    req.push_str("GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: BloodSwarm/0.3.0-alpha.2\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
     let rv = std.bytes.Bytes.into_vec(move req)
     let sent = try { bloodswarm.native.tls_write(conn, rv.view_of())?; true } catch { _ => false }
     if !sent { return (false, empty) }
@@ -368,13 +420,249 @@ priv fn fetch_https(fd: i32, host: str, port: u16, path: str) -> (bool, Vec<u8>)
     (ok && status == 200, body)
 }
 
+pub fn is_udp_url(url: str) -> bool {
+    let b = std.bytes.of_str(url)
+    b.len() >= 6 && b[0] == 'u' && b[1] == 'd' && b[2] == 'p' && b[3] == ':' && b[4] == '/' && b[5] == '/'
+}
+
+struct UdpUrl {
+    host: str = "",
+    ip: [u8; 4] = [0, 0, 0, 0],
+    is_ip: bool = false,
+    port: u16 = 80,
+}
+
+priv fn parse_udp_url(url: str) -> (bool, UdpUrl) {
+    let u = UdpUrl {}
+    let b = std.bytes.of_str(url)
+    if !is_udp_url(url.clone()) { return (false, u) }
+    let start: u64 = 6
+    if start >= b.len() { return (false, u) }
+    let slash = find_sub(b, "/", start)
+    let q = find_sub(b, "?", start)
+    let mut_end = b.len()
+    if slash != 0xFFFF_FFFF_FFFF_FFFF && slash < mut_end { mut_end = slash }
+    if q != 0xFFFF_FFFF_FFFF_FFFF && q < mut_end { mut_end = q }
+    let auth = std.text.from_utf8_lossy(b[start..mut_end])
+    if auth.len() == 0 || auth.len() > 255 { return (false, u) }
+    let ab = std.bytes.of_str(auth)
+    let colon = find_sub(ab, ":", 0)
+    if colon != 0xFFFF_FFFF_FFFF_FFFF {
+        u.host = std.text.from_utf8_lossy(ab[0..colon])
+        let ps = std.text.from_utf8_lossy(ab[colon + 1..ab.len()])
+        let pb = std.bytes.of_str(ps)
+        if pb.len() == 0 || pb.len() > 5 { return (false, u) }
+        let pv: u32 = 0
+        for i in 0..pb.len() {
+            if pb[i] < '0' || pb[i] > '9' { return (false, u) }
+            pv = pv * 10 + (pb[i] - '0').to_u32()
+        }
+        if pv == 0 || pv > 65535 { return (false, u) }
+        u.port = pv.to_u16()
+    } else {
+        u.host = auth.clone()
+        u.port = 80u16
+    }
+    if u.host.len() == 0 { return (false, u) }
+    let hb = std.bytes.of_str(u.host)
+    for i in 0..hb.len() {
+        let c = hb[i]
+        if c == '@' || c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '#' { return (false, u) }
+    }
+    let (isip, ip) = parse_ipv4(u.host.clone())
+    u.is_ip = isip
+    u.ip = ip
+    (true, u)
+}
+
+priv fn put_u32_be(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(((v >> 24) & 0xff).to_u8())
+    out.push_byte(((v >> 16) & 0xff).to_u8())
+    out.push_byte(((v >> 8) & 0xff).to_u8())
+    out.push_byte((v & 0xff).to_u8())
+}
+
+priv fn put_u64_be(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte(((v >> 56) & 0xff).to_u8())
+    out.push_byte(((v >> 48) & 0xff).to_u8())
+    out.push_byte(((v >> 40) & 0xff).to_u8())
+    out.push_byte(((v >> 32) & 0xff).to_u8())
+    out.push_byte(((v >> 24) & 0xff).to_u8())
+    out.push_byte(((v >> 16) & 0xff).to_u8())
+    out.push_byte(((v >> 8) & 0xff).to_u8())
+    out.push_byte((v & 0xff).to_u8())
+}
+
+priv fn be32_at(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24) | (b[off + 1].to_u32() << 16) | (b[off + 2].to_u32() << 8) | b[off + 3].to_u32()
+}
+
+priv fn be64_at(b: [u8], off: u64) -> u64 {
+    (be32_at(b, off).to_u64() << 32) | be32_at(b, off + 4).to_u64()
+}
+
+/// BEP 15 UDP tracker announce over a UDP socket bound to the validated tunnel
+/// device and source address. Outbound-only; never listens. Announces always
+/// report uploaded=0 and port=0.
+pub fn announce_udp(
+    url: str, info_hash: [u8; 20], peer_id: [u8; 20],
+    downloaded: u64, left: u64, event: str,
+    test_mode: bool, device: str, local_ip: [u8; 4],
+) -> AnnounceResult needs { bloodswarm.native.NetSys, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let res = AnnounceResult {}
+    let (up, u) = parse_udp_url(url)
+    if !up {
+        res.error = "invalid UDP tracker URL"
+        return res
+    }
+    let ips: Vec<[u8; 4]> = []
+    if u.is_ip {
+        ips.push(u.ip)
+    } else {
+        let resolv_path = if test_mode {
+            try { std.os.env("BLOODSWARM_TEST_RESOLV_CONF")? } catch { _ => "/etc/resolv.conf" }
+        } else {
+            "/etc/resolv.conf"
+        }
+        let got = resolve_bound(u.host.clone(), device.clone(), local_ip, resolv_path, test_mode)
+        for i in 0..got.len() { ips.push(got[i]) }
+    }
+    if ips.len() == 0 {
+        res.error = "UDP tracker DNS resolution failed through the bound tunnel resolver (or no safe resolver is available)"
+        return res
+    }
+    let mut_last_err = "UDP tracker connect request timed out"
+    for ii in 0..ips.len() {
+        if res.ok { break }
+        let fd = try { bloodswarm.native.udp_socket_v4()? } catch { _ => continue }
+        if !bloodswarm.native.try_bind_device(fd, device.clone()) {
+            bloodswarm.native.close_fd(fd)
+            mut_last_err = "UDP tracker blocked: kernel refused SO_BINDTODEVICE on the selected tunnel"
+            continue
+        }
+        let bound = try { bloodswarm.native.bind_addr(fd, bloodswarm.native.sockaddr_v4(local_ip, 0))?; true } catch { _ => false }
+        if !bound {
+            bloodswarm.native.close_fd(fd)
+            mut_last_err = "UDP tracker blocked: local tunnel address bind failed"
+            continue
+        }
+        let connected = try { bloodswarm.native.connect_addr(fd, bloodswarm.native.sockaddr_v4(ips[ii], u.port))?; true } catch { _ => false }
+        if !connected {
+            bloodswarm.native.close_fd(fd)
+            mut_last_err = "UDP tracker connect failed on the bound route"
+            continue
+        }
+        // Connect handshake (BEP 15): magic, action=0, transaction_id.
+        let mut_conn_id: u64 = 0
+        let mut_got_conn = false
+        for attempt in 0..2u64 {
+            if mut_got_conn { break }
+            let rb = [0u8; 4]
+            let _ = try { bloodswarm.native.fill_random(mut rb[0..4])?; true } catch { _ => false }
+            let txid = be32_at(rb, 0)
+            let req = std.bytes.Bytes.new()
+            put_u64_be(mut req, 0x41727101980u64)
+            put_u32_be(mut req, 0u32)
+            put_u32_be(mut req, txid)
+            let rv = std.bytes.Bytes.into_vec(move req)
+            let sent = try { bloodswarm.native.NetSys.send(fd, rv.view_of(), rv.len(), 0)? } catch { _ => -1i64 }
+            if sent <= 0 { continue }
+            if !bloodswarm.native.wait_fd(fd, bloodswarm.native.POLLIN, 4000) { mut_last_err = "UDP tracker connect request timed out"; continue }
+            let buf = Vec.filled(2048, 0u8)
+            let n = try { bloodswarm.native.NetSys.recv(fd, mut buf[0..2048], 2048, 0)? } catch { _ => 0i64 }
+            if n < 16 { continue }
+            let bv = buf.view_of()
+            if be32_at(bv, 0) == 0u32 && be32_at(bv, 4) == txid {
+                mut_conn_id = be64_at(bv, 8)
+                mut_got_conn = true
+            }
+        }
+        if !mut_got_conn {
+            bloodswarm.native.close_fd(fd)
+            continue
+        }
+        let mut_ann_ok = false
+        let mut_err_text = ""
+        for attempt2 in 0..2u64 {
+            if mut_ann_ok { break }
+            let rb2 = [0u8; 8]
+            let _ = try { bloodswarm.native.fill_random(mut rb2[0..8])?; true } catch { _ => false }
+            let txid2 = be32_at(rb2, 0)
+            let key = be32_at(rb2, 4)
+            let ev: u32 = if event == "completed" { 1u32 } else if event == "started" { 2u32 } else if event == "stopped" { 3u32 } else { 0u32 }
+            let req = std.bytes.Bytes.new()
+            put_u64_be(mut req, mut_conn_id)
+            put_u32_be(mut req, 1u32)
+            put_u32_be(mut req, txid2)
+            for i in 0..20u64 { req.push_byte(info_hash[i]) }
+            for i in 0..20u64 { req.push_byte(peer_id[i]) }
+            put_u64_be(mut req, downloaded)
+            put_u64_be(mut req, left)
+            put_u64_be(mut req, 0u64)
+            put_u32_be(mut req, ev)
+            put_u32_be(mut req, 0u32)
+            put_u32_be(mut req, key)
+            put_u32_be(mut req, 50u32)
+            req.push_byte(0u8)
+            req.push_byte(0u8)
+            let rv = std.bytes.Bytes.into_vec(move req)
+            let sent = try { bloodswarm.native.NetSys.send(fd, rv.view_of(), rv.len(), 0)? } catch { _ => -1i64 }
+            if sent <= 0 { continue }
+            if !bloodswarm.native.wait_fd(fd, bloodswarm.native.POLLIN, 4000) { mut_last_err = "UDP tracker announce timed out"; continue }
+            let buf = Vec.filled(4096, 0u8)
+            let n = try { bloodswarm.native.NetSys.recv(fd, mut buf[0..4096], 4096, 0)? } catch { _ => 0i64 }
+            if n < 8 { continue }
+            let nl = n.to_u64()
+            let bv = buf.view_of()
+            let action = be32_at(bv, 0)
+            let rtx = be32_at(bv, 4)
+            if rtx != txid2 { continue }
+            if action == 3u32 {
+                let msg = if nl > 8 { std.text.from_utf8_lossy(bv[8..nl]) } else { "tracker error" }
+                mut_err_text = msg
+                break
+            }
+            if action != 1u32 || nl < 20 { continue }
+            let iv = be32_at(bv, 8)
+            if iv > 0u32 && iv <= 604800u32 {
+                res.interval = iv.to_u64()
+            } else {
+                res.interval = 1800u64
+            }
+            let mut_p: u64 = 20
+            while mut_p + 6 <= nl && res.peers.len() < 512 {
+                let pa = PeerAddr {
+                    ip: [bv[mut_p], bv[mut_p + 1], bv[mut_p + 2], bv[mut_p + 3]],
+                    port: ((bv[mut_p + 4].to_u32() << 8) | bv[mut_p + 5].to_u32()).to_u16(),
+                }
+                if pa.port > 0 { res.peers.push(pa) }
+                mut_p += 6
+            }
+            res.ok = true
+            res.error = ""
+            mut_ann_ok = true
+        }
+        bloodswarm.native.close_fd(fd)
+        if mut_ann_ok { return res }
+        if mut_err_text.len() > 0 {
+            res.error = "UDP tracker error: ${mut_err_text}"
+            return res
+        }
+    }
+    res.error = mut_last_err
+    res
+}
+
 /// Announce to one tracker URL. `allow_http` must be explicitly true only in the
-/// isolated test swarm; production internet mode requires HTTPS.
+/// isolated test swarm; production internet mode requires HTTPS or BEP 15 UDP.
 pub fn announce(
     url: str, info_hash: [u8; 20], peer_id: [u8; 20],
     downloaded: u64, left: u64, event: str,
     allow_http: bool, test_mode: bool, device: str, local_ip: [u8; 4],
 ) -> AnnounceResult needs { bloodswarm.native.NetSys, bloodswarm.native.CryptoSys, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if is_udp_url(url.clone()) {
+        return announce_udp(url, info_hash, peer_id, downloaded, left, event, test_mode, device, local_ip)
+    }
     let res = AnnounceResult {}
     let (up, u) = parse_url(url)
     if !up {
@@ -394,11 +682,11 @@ pub fn announce(
         } else {
             "/etc/resolv.conf"
         }
-        let got = resolve_bound(u.host, device, local_ip, resolv_path)
+        let got = resolve_bound(u.host.clone(), device.clone(), local_ip, resolv_path, test_mode)
         for i in 0..got.len() { ips.push(got[i]) }
     }
     if ips.len() == 0 {
-        res.error = "tracker host did not resolve through the bound resolver"
+        res.error = "DNS resolution failed through the bound tunnel resolver (or no safe resolver is available)"
         return res
     }
     let q = std.bytes.Bytes.new()
@@ -415,36 +703,44 @@ pub fn announce(
 
     let body: Vec<u8> = []
     let fetched = false
+    let mut_fail = "tracker did not return an HTTP 200 response on the bound route"
     for i in 0..ips.len() {
         if fetched { break }
-        let fd = try { bloodswarm.native.tcp_socket()? } catch { _ => continue }
-        if !bloodswarm.native.try_bind_device(fd, device) {
+        let fd = try { bloodswarm.native.tcp_socket()? } catch { _ => { mut_fail = "tracker socket creation failed"; continue } }
+        if !bloodswarm.native.try_bind_device(fd, device.clone()) {
             bloodswarm.native.close_fd(fd)
+            mut_fail = "tracker blocked: kernel refused SO_BINDTODEVICE on the selected tunnel"
             continue
         }
         if !try_bind_local(fd, local_ip) {
             bloodswarm.native.close_fd(fd)
+            mut_fail = "tracker blocked: local tunnel address bind failed"
             continue
         }
         bloodswarm.native.set_tcp_syncnt(fd, 3)
         let conn_ok = try { bloodswarm.native.connect_addr(fd, bloodswarm.native.sockaddr_v4(ips[i], u.port))?; true } catch { _ => false }
         if !conn_ok {
             bloodswarm.native.close_fd(fd)
+            mut_fail = "tracker TCP connect timed out or was refused on the bound route"
             continue
         }
         let (ok, b) = if u.https {
-            fetch_https(fd, u.host, u.port, path_s)
+            fetch_https(fd, u.host, u.port, path_s.clone())
         } else {
-            fetch_http(fd, u.host, path_s)
+            fetch_http(fd, u.host, path_s.clone())
         }
         if ok {
             for k in 0..b.len() { body.push(b[k]) }
             fetched = true
+        } else if u.https {
+            mut_fail = "tracker TLS handshake, certificate verification, or HTTP 200 response failed"
+        } else {
+            mut_fail = "tracker HTTP request failed"
         }
         bloodswarm.native.close_fd(fd)
     }
     if !fetched {
-        res.error = "tracker did not return an HTTP 200 response on the bound route"
+        res.error = mut_fail
         return res
     }
     let doc = try { bloodswarm.bencode.parse(move body)? } catch { _ => { res.error = "tracker response is not valid bencode"; return res } }

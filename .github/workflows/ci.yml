@@ -56,16 +56,22 @@ jobs:
           blood test metainfo_tests.blood
           blood test localtest_tests.blood
           blood test download_only_tests.blood
+          blood test engine_pipeline_tests.blood
           blood test engine_ref_tests.blood
           blood test policy_tests.blood
+          blood test policy_route_probe.blood
+          blood test discovery_tests.blood
+          blood test hash_flow_tests.blood
+          blood test selection_tests.blood
           blood test worker_tests.blood
+          sh tests/identity/run_identity_policy_tests.sh
 
       # Native window builds need Linux graphics/font headers and wgpu-native.
       # They are documented in README.md and are not run in this hosted runner.
 
   independent-download-only:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 40
     permissions:
       contents: read
     env:
@@ -120,6 +126,21 @@ jobs:
             "BLOODSWARM_BLOOD=/tmp/bs-ci/home/.blood/bin/blood" \
             "BS_EVIDENCE_DIR=/tmp/bs-ci/evidence" \
             unshare -rn /tmp/refclient-venv/bin/python /tmp/bs-ci/repo/tests/independent/verify.py
+          sudo env "HOME=/tmp/bs-ci/home" "BLOOD_TOOLCHAIN=0.0.25" \
+            "BLOODSWARM_BLOOD=/tmp/bs-ci/home/.blood/bin/blood" \
+            "BS_EVIDENCE_DIR=/tmp/bs-ci/tracker" \
+            unshare -rn /tmp/refclient-venv/bin/python /tmp/bs-ci/repo/tests/independent/tracker_accounting_repro.py
+          sudo env "BLOODSWARM_BLOOD=/tmp/bs-ci/home/.blood/bin/blood" \
+            unshare -rn python3 /tmp/bs-ci/repo/tests/independent/policy_routing.py
+          sudo env "HOME=/tmp/bs-ci/home" "BLOOD_TOOLCHAIN=0.0.25" \
+            "BLOODSWARM_BLOOD=/tmp/bs-ci/home/.blood/bin/blood" \
+            "BS_EVIDENCE_DIR=/tmp/bs-ci/dualstack" \
+            unshare -rn python3 /tmp/bs-ci/repo/tests/independent/dualstack.py
+          sudo env "HOME=/tmp/bs-ci/home" "BLOOD_TOOLCHAIN=0.0.25" \
+            "BLOODSWARM_REF_PYTHON=/tmp/refclient-venv/bin/python" \
+            "BLOODSWARM_BLOOD=/tmp/bs-ci/home/.blood/bin/blood" \
+            "BS_HASH_EVIDENCE_DIR=/tmp/bs-ci/hash-flow" \
+            unshare -rn /tmp/refclient-venv/bin/python /tmp/bs-ci/repo/tests/independent/hash_flow_test.py
           sudo chmod -R a+rX /tmp/bs-ci/evidence
 
       - name: Upload independent verification evidence

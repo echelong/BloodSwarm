@@ -1,0 +1,25 @@
+/// Live tunnel-policy probe used by isolated routing tests.
+/// When BLOODSWARM_POLICY_IFACE is unset the test is a no-op.
+namespace bloodswarm.policyprobe
+
+priv fn env_text(name: str) -> str needs { std.sys.Env } {
+    try { std.os.env(name)? } catch { _ => "" }
+}
+
+test "live tunnel policy probe" {
+    provide { bloodswarm.native.NetSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let iface = env_text("BLOODSWARM_POLICY_IFACE")
+        if iface.len() > 0 {
+            let expect = env_text("BLOODSWARM_POLICY_EXPECT")
+            let (ok, ip, err) = bloodswarm.policy.validate_tunnel(iface, "")
+            if expect == "pass" {
+                assert ok
+                assert err.len() == 0
+                assert ip[0] != 0 || ip[1] != 0 || ip[2] != 0 || ip[3] != 0
+            } else {
+                assert !ok
+                assert err.len() > 0
+            }
+        }
+    }
+}

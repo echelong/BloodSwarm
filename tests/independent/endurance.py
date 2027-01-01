@@ -387,6 +387,17 @@ def main():
         # 1. Long soak (>5 min active transfer).
         run_soak(NET)
 
+        # 1b. Separate uninterrupted transfer lasting more than 30 minutes.
+        t_long = time.time()
+        res_long = simple_download(NET, "longsoak", [("long.bin", 48_000_000)], port=7105, throttle=24000, timeout=2400)
+        elapsed_long = time.time() - t_long
+        long_ok = (res_long["run"].get("exit_code") == 0 and res_long["status"].get("state") == "2"
+                   and res_long["files"].get("long.bin") == res_long["expected"]["long.bin"])
+        check("longsoak: uninterrupted transfer completed with matching SHA-256", long_ok, {"run": res_long["run"].get("exit_code"), "state": res_long["status"].get("state")})
+        check("longsoak: wall time > 30 minutes", elapsed_long > 1800, elapsed_long)
+        check("longsoak: zero payload upload", res_long["status"].get("file_payload_bytes_sent") == "0" and res_long["proxy"].get("c2s_piece_payload_bytes") == 0, res_long["status"].get("file_payload_bytes_sent"))
+        RESULTS["longsoak"] = {"elapsed_s": round(elapsed_long, 2), "status": res_long["status"], "proxy": res_long["proxy"]}
+
         # 2. Disk write exhaustion (RLIMIT_FSIZE) then recovery.
         root = OUT / "fixture_disk"
         root.mkdir(parents=True, exist_ok=True)
