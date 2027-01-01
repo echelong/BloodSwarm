@@ -130,7 +130,8 @@ jobs:
             "BLOODSWARM_BLOOD=/tmp/bs-ci/home/.blood/bin/blood" \
             "BS_EVIDENCE_DIR=/tmp/bs-ci/tracker" \
             unshare -rn /tmp/refclient-venv/bin/python /tmp/bs-ci/repo/tests/independent/tracker_accounting_repro.py
-          sudo env "BLOODSWARM_BLOOD=/tmp/bs-ci/home/.blood/bin/blood" \
+          sudo env "HOME=/tmp/bs-ci/home" "BLOOD_TOOLCHAIN=0.0.25" \
+            "BLOODSWARM_BLOOD=/tmp/bs-ci/home/.blood/bin/blood" \
             unshare -rn python3 /tmp/bs-ci/repo/tests/independent/policy_routing.py
           sudo env "HOME=/tmp/bs-ci/home" "BLOOD_TOOLCHAIN=0.0.25" \
             "BLOODSWARM_BLOOD=/tmp/bs-ci/home/.blood/bin/blood" \

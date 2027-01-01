@@ -78,6 +78,7 @@ def main():
     moved = sh(["ip", "route", "get", "1.1.1.1"]).stdout
     check("positive control: IPv4 route change reaches alt0", "dev alt0" in moved, moved)
     env = dict(os.environ)
+    env.setdefault("BLOOD_TOOLCHAIN", "0.0.25")
     env["BLOODSWARM_POLICY_IFACE"] = "tun0"
     env["BLOODSWARM_POLICY_EXPECT"] = "fail"
     blood = os.environ.get("BLOODSWARM_BLOOD") or "blood"

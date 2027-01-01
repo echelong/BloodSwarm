@@ -30,6 +30,7 @@ def blood_probe(iface, expect):
     env = dict(os.environ)
     env["BLOODSWARM_POLICY_IFACE"] = iface
     env["BLOODSWARM_POLICY_EXPECT"] = expect
+    env.setdefault("BLOOD_TOOLCHAIN", "0.0.25")
     # Headless policy probe does not need the UI mount namespace. Using the
     # host Blood binary avoids nested unshare and repeated wrapper setup.
     blood = os.environ.get("BLOODSWARM_BLOOD") or "blood"
@@ -70,7 +71,9 @@ def main():
 
     # Compile the probe once so later validations measure policy, not rebuild time.
     blood = os.environ.get("BLOODSWARM_BLOOD") or "blood"
-    built = subprocess.run([blood, "test", "policy_route_probe.blood"], cwd=str(REPO), capture_output=True, text=True)
+    env = dict(os.environ)
+    env.setdefault("BLOOD_TOOLCHAIN", "0.0.25")
+    built = subprocess.run([blood, "test", "policy_route_probe.blood"], cwd=str(REPO), env=env, capture_output=True, text=True)
     if built.returncode != 0:
         print(built.stdout)
         print(built.stderr, file=sys.stderr)
