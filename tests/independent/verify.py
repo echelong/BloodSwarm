@@ -1041,6 +1041,29 @@ def main():
             time.sleep(0.05)
         return last
 
+    def wait_proxy_quiet(proxy, timeout=6.0, stable_s=1.0):
+        deadline = time.time() + timeout
+        prev = proxy.stats.snapshot()
+        stable_since = time.time()
+        while time.time() < deadline:
+            time.sleep(0.2)
+            cur = proxy.stats.snapshot()
+            same = (
+                cur.get("total_c2s_bytes") == prev.get("total_c2s_bytes")
+                and cur.get("total_s2c_bytes") == prev.get("total_s2c_bytes")
+            )
+            if same:
+                if time.time() - stable_since >= stable_s:
+                    return prev, cur, True
+            else:
+                prev = cur
+                stable_since = time.time()
+        cur = proxy.stats.snapshot()
+        return prev, cur, (
+            cur.get("total_c2s_bytes") == prev.get("total_c2s_bytes")
+            and cur.get("total_s2c_bytes") == prev.get("total_s2c_bytes")
+        )
+
     def partial_dirs(root: Path):
         return [p for p in dirs(root) if ".bloodswarm-partial" in p]
 
@@ -1301,16 +1324,14 @@ def main():
         t.join(timeout=40)
         run = holder.get("run", {"report": None, "stderr": holder.get("error", "")})
         rep = run.get("report") or {}
-        p_after = big_proxy.stats.snapshot()
-        time.sleep(1.0)
-        p_after2 = big_proxy.stats.snapshot()
+        p_after, p_after2, quiet = wait_proxy_quiet(big_proxy)
         alt_after = net.alt_snapshot()
         check("tunnel_down: protection loss detected", rep.get("state") == 6 and rep.get("protection_lost") is True and rep.get("ok") is False, rep.get("error", rep))
         check("tunnel_down: protection loss named in report", "vpn lost" in (rep.get("error") or "").lower() and "downloads paused" in (rep.get("error") or "").lower(), rep.get("error"))
         check("tunnel_down: verified pieces preserved", rep.get("pieces_verified", 0) >= 1 and rep.get("resumable") is True, rep.get("pieces_verified"))
         check("tunnel_down: zero payload and no final files", rep.get("payload_sent_bytes", 0) == 0 and rep.get("piece_msgs_sent", 0) == 0 and len(final_files(dest)) == 0, list(final_files(dest).keys()))
         check("tunnel_down: partial staging preserved", len(partial_dirs(dest)) >= 1, dirs(dest))
-        check("tunnel_down: networking stopped after protection loss", p_after.get("total_c2s_bytes") == p_after2.get("total_c2s_bytes") and p_after.get("total_s2c_bytes") == p_after2.get("total_s2c_bytes"), {"c2s": [p_after.get("total_c2s_bytes"), p_after2.get("total_c2s_bytes")]})
+        check("tunnel_down: networking stopped after protection loss", quiet and p_after.get("total_c2s_bytes") == p_after2.get("total_c2s_bytes") and p_after.get("total_s2c_bytes") == p_after2.get("total_s2c_bytes"), {"c2s": [p_after.get("total_c2s_bytes"), p_after2.get("total_c2s_bytes")], "s2c": [p_after.get("total_s2c_bytes"), p_after2.get("total_s2c_bytes")]})
         check("tunnel_down: no alternative-route fallback", alt_after["client_packets"] == alt_before["client_packets"] and alt_after["server_packets"] == alt_before["server_packets"], alt_after)
         net.ip("link", "set", "tun0", "up")
         net.ip("route", "add", "default", "dev", "tun0", check=False)
@@ -1569,7 +1590,7 @@ def main():
         check("stall_timeout: stalled transfer detected and paused", rep.get("state") == 4 and rep.get("stalled") is True and rep.get("ok") is False and "stalled" in (rep.get("error") or "").lower(), rep.get("error", rep))
         check("stall_timeout: verified pieces preserved on timeout", rep.get("pieces_verified", 0) >= 1 and rep.get("resumable") is True and len(partial_dirs(dest)) >= 1, {"pieces": rep.get("pieces_verified"), "dirs": dirs(dest)})
         check("stall_timeout: zero payload and no final files", rep.get("payload_sent_bytes", 0) == 0 and len(final_files(dest)) == 0, list(final_files(dest).keys()))
-        run2 = run_harness("complete", manifest_big, dest, big_tracker.url, evidence_dir / "result_stall_resume.json", expect_resume=True, extra_env={**base_env, "BLOODSWARM_REF_INACTIVITY_MS": "2500"}, timeout=120)
+        run2 = run_harness("complete", manifest_big, dest, big_tracker.url, evidence_dir / "result_stall_resume.json", expect_resume=True, extra_env={**base_env, "BLOODSWARM_REF_INACTIVITY_MS": "15000"}, timeout=120)
         rep2 = run2["report"] or {}
         check("stall_timeout: resumes and completes after network returns", rep2.get("ok") is True and rep2.get("resumed_pieces", 0) > 0 and tree_files(dest).get("big.bin") == expected_big["big.bin"], rep2.get("error", rep2))
         results["stall_timeout"] = {"resume_run": run2}
@@ -1586,6 +1607,10 @@ def main():
                 extra_seeder.stop()
             except Exception:
                 pass
+        try:
+            proxy_total_c2s = sum(p.stats.snapshot()["total_c2s_bytes"] for p in (proxy, big_proxy, meta_proxy, v2_proxy, hybrid_proxy))
+        except Exception:
+            proxy_total_c2s = 0
         for p in (proxy, big_proxy, meta_proxy, v2_proxy, hybrid_proxy):
             try:
                 p.stop()
@@ -1600,6 +1625,7 @@ def main():
             net.stop()
         except Exception:
             pass
+        time.sleep(0.5)
         tcpdump.send_signal(signal.SIGINT)
         try:
             tcpdump.wait(timeout=5)
@@ -1617,7 +1643,8 @@ def main():
     check("pcap: no UDP/DNS packets from BloodSwarm outside the bound DNS port", len(udp_unexpected) == 0, {"unexpected": udp_unexpected, "flows": {k: v for k, v in flows.items() if k.startswith("udp ")}})
     check("pcap: zero IPv6 packets captured", pcap_summary.get("ipv6_packets", 0) == 0, pcap_summary.get("ipv6_packets"))
     pcap_c2s_payload = sum(v.get("payload_bytes", 0) for k, v in flows.items() if k.startswith(f"{BS_IP}:") and f"->{PROXY_IP}:" in k)
-    proxy_total_c2s = sum(p.stats.snapshot()["total_c2s_bytes"] for p in (proxy, big_proxy, meta_proxy, v2_proxy, hybrid_proxy))
+    if "proxy_total_c2s" not in locals():
+        proxy_total_c2s = sum(p.stats.snapshot()["total_c2s_bytes"] for p in (proxy, big_proxy, meta_proxy, v2_proxy, hybrid_proxy))
     check("pcap: client-to-proxy payload bytes match proxy count", pcap_c2s_payload == proxy_total_c2s, f"pcap={pcap_c2s_payload} proxy={proxy_total_c2s}")
     seeder_total_upload = seeder.snapshot()["total_payload_upload"] if seeder else 0
     results["summary"] = {

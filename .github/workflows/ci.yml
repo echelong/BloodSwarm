@@ -141,7 +141,11 @@ jobs:
             "BLOODSWARM_BLOOD=/tmp/bs-ci/home/.blood/bin/blood" \
             "BS_HASH_EVIDENCE_DIR=/tmp/bs-ci/hash-flow" \
             unshare -rn /tmp/refclient-venv/bin/python /tmp/bs-ci/repo/tests/independent/hash_flow_test.py
-          sudo chmod -R a+rX /tmp/bs-ci/evidence
+          sudo chmod -R a+rX /tmp/bs-ci/evidence /tmp/bs-ci/tracker /tmp/bs-ci/dualstack /tmp/bs-ci/hash-flow
+
+      - name: Make independent evidence readable
+        if: always()
+        run: sudo chmod -R a+rX /tmp/bs-ci/evidence /tmp/bs-ci/tracker /tmp/bs-ci/dualstack /tmp/bs-ci/hash-flow || true
 
       - name: Upload independent verification evidence
         if: always()
